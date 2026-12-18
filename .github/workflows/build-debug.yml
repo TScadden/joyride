@@ -20,11 +20,14 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # The runner image ships an Android SDK (ANDROID_HOME is preset).
+      # android-actions/setup-android@v3 fails on current cmdline-tools
+      # (it tries to install the removed legacy 'tools' package), so
+      # install the SDK 37 packages directly with sdkmanager instead.
       - name: Install SDK 37 packages
-        run: sdkmanager "platforms;android-37" "build-tools;37.0.0"
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" "platform-tools"
 
       - name: Run debug unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
