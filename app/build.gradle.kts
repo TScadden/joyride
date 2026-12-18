@@ -9,7 +9,7 @@ android {
         applicationId = "inc.fun.joyride"
         minSdk = 33
         targetSdk = 37
-        versionCode = 30
+        versionCode = 31
         versionName = "0.1.22"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -86,6 +86,16 @@ dependencies {
     // is deliberately excluded — the brain is phone-only and the planner
     // boundary stays in-process method calls, never sockets.
     implementation("io.github.whyisitworking:llamabro:2.4.0-alpha")
+    // fix4 (GPU evaluation): the OpenCL backend artifact — the core
+    // module above ships CPU native libraries only; this sibling
+    // artifact (same version) registers the ggml-opencl backend via
+    // manifest meta-data. It is used ONLY when the user turns on the
+    // GPU acceleration planner setting (DevicePolicy.Auto); with the
+    // setting off the planner pins DevicePolicy.Only(Cpu) and this
+    // backend is never selected. The hexagon artifact is deliberately
+    // NOT included: the Pixel's Tensor SoC has no Hexagon NPU, so it
+    // could never load there.
+    implementation("io.github.whyisitworking:llamabro-opencl:2.4.0-alpha")
     // Phase 4 voice: sherpa-onnx ships no Maven artifact; the official
     // release AAR is fetched in CI, pinned by SHA-256 (see the build
     // workflow), and placed in libs/. It is never committed.

@@ -26,6 +26,21 @@ object LocalCommands {
     private val OPEN = Regex("^open\\s+(?:the\\s+)?(?:app\\s+)?(.+)$", RegexOption.IGNORE_CASE)
     private val SCROLL = Regex("^(?:scroll|swipe)(?:\\s+(up|down|left|right))?$", RegexOption.IGNORE_CASE)
     private val TAP_NUMBER = Regex("^(?:tap|click|press|select)(?:\\s+on)?\\s+(?:number\\s+|#)?(\\d+)$", RegexOption.IGNORE_CASE)
+    // fix4 (Defect 3a): ordinal references — "click the first one".
+    // The field run needed a planner trip for this trivial tap. Note
+    // the distinction the words carry: "tap 2" names node id 2 (the
+    // numbered-target system), while "tap the second one" names the
+    // second TAPPABLE control in reading order — what a person means
+    // looking at a list of conversations, results, or icons.
+    private val TAP_ORDINAL = Regex(
+        "^(?:tap|click|press|select)(?:\\s+on)?\\s+(?:the\\s+)?" +
+            "(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last)(?:\\s+one)?$",
+        RegexOption.IGNORE_CASE)
+    private val ORDINALS = mapOf(
+        "first" to 1, "second" to 2, "third" to 3, "fourth" to 4,
+        "fifth" to 5, "sixth" to 6, "seventh" to 7, "eighth" to 8,
+        "ninth" to 9, "tenth" to 10,
+    )
     private val TAP_LABEL = Regex("^(?:tap|click|press|select)(?:\\s+on)?\\s+(.+)$", RegexOption.IGNORE_CASE)
     private val TYPE = Regex("^type\\s+(.+)$", RegexOption.IGNORE_CASE)
     private val BACK = Regex("^(?:go\\s+)?back$", RegexOption.IGNORE_CASE)
@@ -87,6 +102,23 @@ object LocalCommands {
             val name = node.text.ifBlank { node.desc }.ifBlank { "target $id" }
             return handled(PlanAction("tap", node = id, expect = Expect(Expect.Kind.ANY_CHANGE)),
                 say = "Tapping $name", label = "tap $id ($name)")
+        }
+        // fix4 (Defect 3a): ordinals resolve against the tappable
+        // nodes in reading order — the window root (the first node)
+        // is never a target, as everywhere in the local layer. The
+        // pattern is anchored, so "tap the first national bank" is
+        // NOT stolen from the label matcher below; an ordinal past
+        // the end of the list goes to the planner like any miss.
+        TAP_ORDINAL.find(text)?.let { match ->
+            val word = match.groupValues[1].lowercase()
+            val tappable = obs.nodes.drop(1).filter { it.clickable }
+            val node = if (word == "last") tappable.lastOrNull()
+                else tappable.getOrNull(ORDINALS.getValue(word) - 1)
+                ?: return Resolution.NeedsPlanner
+            val name = node.text.ifBlank { node.desc }.ifBlank { "target ${node.id}" }
+            return handled(
+                PlanAction("tap", node = node.id, expect = Expect(Expect.Kind.ANY_CHANGE)),
+                say = "Tapping $name", label = "tap $word one ($name)")
         }
         TAP_LABEL.find(text)?.let { match ->
             val label = match.groupValues[1].trim()

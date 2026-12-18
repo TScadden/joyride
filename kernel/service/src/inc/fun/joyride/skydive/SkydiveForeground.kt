@@ -45,6 +45,8 @@ class SkydiveForeground : android.app.Service() {
     private var gesture: SkydiveGesture? = null
     private var local: LocalSession? = null
     private var localProjection: MediaProjection? = null
+    /** fix4: set by onDestroy — a destroying service never restarts a queued session. */
+    @Volatile private var destroying = false
     private var target: SkydiveWindows.Target? = null
     private var serial = 0L
     private var w = 0
@@ -52,12 +54,20 @@ class SkydiveForeground : android.app.Service() {
     @Volatile var generation = -1L
         private set
     private val locked = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) = end("Screen locked")
+        override fun onReceive(context: Context, intent: Intent) {
+            // A locked phone starts nothing: the queue dies with the
+            // session rather than firing later behind the lock screen.
+            end("Screen locked", allowQueueStart = false)
+        }
     }
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "stop") { end(); stopSelf(); return START_NOT_STICKY }
-        if (active != null) return START_NOT_STICKY
+        if (intent?.action == "stop") {
+            // fix4: end() may restart with a queued instruction; only
+            // stop the service when it did not.
+            if (!end()) stopSelf()
+            return START_NOT_STICKY
+        }
         val projection = intent?.getParcelableExtra("projection", Intent::class.java)
         val localTask = intent?.getStringExtra("local_task")
         val voiceTask = intent?.getStringExtra("voice_task")
@@ -65,12 +75,53 @@ class SkydiveForeground : android.app.Service() {
         val localPlanner = intent?.getStringExtra("planner") ?: "stub"
         val localModel = intent?.getStringExtra("model")
         val localBenchmark = intent?.getIntExtra("benchmark", 0) ?: 0
+        val gpu = intent?.getBooleanExtra("gpu", false) ?: false
         val localText = localTask ?: voiceTask ?: assistTask
+        if (active != null) {
+            // fix4 (Defect 3b): an instruction that arrives while a
+            // session runs must never vanish silently. Queue it (one
+            // slot) and say so where the user can see it; it starts
+            // when the running session ends. Benchmark starts are
+            // machine-driven and keep the old drop — a synthetic task
+            // surprising the user later would be worse than the drop.
+            if (localText != null && localBenchmark == 0) {
+                val queued = PendingInstruction.offer(localText, localPlanner, localModel, gpu)
+                val note = if (queued)
+                    "Still working on it — '$localText' is queued and runs next."
+                else
+                    "Still working on it — one request is already queued."
+                LocalStatus.log(note)
+                Toast.makeText(this, note, Toast.LENGTH_LONG).show()
+                Log.i("Joyride", "local busy: queued=$queued task='$localText'")
+            }
+            return START_NOT_STICKY
+        }
         val access = SkydiveWindows.instance
         if (access == null || localText == null ||
             (localTask != null && projection == null)) {
             stopSelf(); return START_NOT_STICKY
         }
+        startSession(localText, projection, localPlanner, localModel, gpu, localBenchmark,
+            goHome = voiceTask == null && assistTask == null)
+        return START_NOT_STICKY
+    }
+
+    /**
+     * fix4: the full session setup, shared by onStartCommand and by
+     * the queued-instruction restart in [end]. [goHome] is true only
+     * for typed tasks — voice, assist and queued tasks act on the
+     * screen the user is looking at.
+     */
+    private fun startSession(
+        task: String,
+        projection: Intent?,
+        plannerKind: String,
+        modelId: String?,
+        gpu: Boolean,
+        benchmarkId: Int,
+        goHome: Boolean,
+    ) {
+        val access = SkydiveWindows.instance ?: run { stopSelf(); return }
         ax = access
         ax.dismissEndAlert()
         val manager = getSystemService(NotificationManager::class.java)!!
@@ -92,15 +143,15 @@ class SkydiveForeground : android.app.Service() {
                 onStopRequested = { end() })
             gesture = SkydiveGesture(ax, screen, controls!!, timing.getJSONObject("input").getLong("skydiveHoldMs"))
             StartWidget.refresh(this)
-            // Voice and assistant tasks address the screen the user is
-            // looking at; sending them Home first would break commands
-            // like "scroll down". Typed local tasks keep the Home start.
-            if (voiceTask == null && assistTask == null) {
+            // Voice, assistant and queued tasks address the screen
+            // the user is looking at; sending them Home first would
+            // break commands like "scroll down". Typed local tasks
+            // keep the Home start.
+            if (goHome) {
                 check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
             }
-            startLocal(localText, projection, localPlanner, localModel, localBenchmark)
+            startLocal(task, projection, plannerKind, modelId, benchmarkId, gpu)
         } catch (_: Exception) { end("Could not start. Check app control and try again.") }
-        return START_NOT_STICKY
     }
 
     fun connected(voice: Boolean) {
@@ -129,6 +180,7 @@ class SkydiveForeground : android.app.Service() {
         plannerKind: String,
         modelId: String?,
         benchmarkId: Int,
+        gpu: Boolean,
     ) {
         if (projection != null) runCatching {
             val manager = getSystemService(MediaProjectionManager::class.java)!!
@@ -140,7 +192,7 @@ class SkydiveForeground : android.app.Service() {
         }.onFailure { Log.w("Joyride", "Local projection grant unused", it) }
         armLocalDisplay()
         if (benchmarkId > 0) Log.i("Joyride", "local benchmark task #$benchmarkId")
-        val (planner, label) = buildPlanner(plannerKind, modelId)
+        val (planner, label) = buildPlanner(plannerKind, modelId, gpu)
         local = LocalSession(this, ax, task, planner,
             buildVision(), seed = AssistSeed.take(), plannerLabel = label)
             .also { it.start() }
@@ -171,15 +223,19 @@ class SkydiveForeground : android.app.Service() {
      * first plan fails the session loudly with the reason — the old
      * silent fallback to the stub is gone.
      */
-    private fun buildPlanner(plannerKind: String, modelId: String?): Pair<LocalPlanner, String> {
+    private fun buildPlanner(
+        plannerKind: String,
+        modelId: String?,
+        gpu: Boolean,
+    ): Pair<LocalPlanner, String> {
         val resolution = PlannerResolution.resolve(plannerKind, modelId) { spec ->
             inc.`fun`.joyride.ModelStore.isInstalled(this, spec)
         }
-        Log.i("Joyride", "local planner: ${resolution.describe()}")
+        Log.i("Joyride", "local planner: ${resolution.describe()} gpu=$gpu")
         val planner = when (resolution) {
             is PlannerResolution.Stub -> StubPlanner()
             is PlannerResolution.Llama -> LlamaPlanner(this, resolution.spec,
-                inc.`fun`.joyride.ModelStore.file(this, resolution.spec))
+                inc.`fun`.joyride.ModelStore.file(this, resolution.spec), gpuEnabled = gpu)
             is PlannerResolution.MissingModel -> UnavailablePlanner(
                 "The ${resolution.spec.displayName} model is not downloaded yet. " +
                     "Open Rusty and download it, or pick the stub planner.")
@@ -256,8 +312,15 @@ class SkydiveForeground : android.app.Service() {
         } catch (_: Exception) { done(false) }
     }
 
-    fun end(reason: String? = null) {
-        if (active !== this) return
+    /**
+     * Tear the session down. Returns true when a queued instruction
+     * (fix4, Defect 3b) was started as the next session instead of
+     * the service stopping — callers that stopSelf() after end()
+     * must honor that, or they would kill the session they just
+     * started.
+     */
+    fun end(reason: String? = null, allowQueueStart: Boolean = true): Boolean {
+        if (active !== this) return false
         // fix3: stop the session FIRST. LocalSession.stop() flips the
         // cancel state, abandons any in-flight generation, and writes
         // the terminal "Stopped" state synchronously — the proof of
@@ -294,7 +357,24 @@ class SkydiveForeground : android.app.Service() {
         if (reason != null) Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
         Log.i("Joyride", message)
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        // fix4 (Defect 3b): an instruction queued behind this session
+        // starts NOW, as the next session — the user was told it
+        // would run next, so it runs next, on the screen as it stands
+        // (no projection, no Home detour). A destroying service and
+        // the screen-lock path never restart; their queues are
+        // cleared instead of firing later uninvited.
+        val queued = if (allowQueueStart && !destroying) PendingInstruction.take()
+            else { PendingInstruction.clear(); null }
+        if (queued == null) {
+            stopSelf()
+            return false
+        }
+        Log.i("Joyride", "local queued session start task='${queued.task}' " +
+            "planner=${queued.plannerKind} gpu=${queued.gpu}")
+        LocalStatus.log("Starting queued request: '${queued.task}'")
+        startSession(queued.task, projection = null, plannerKind = queued.plannerKind,
+            modelId = queued.modelId, gpu = queued.gpu, benchmarkId = 0, goHome = false)
+        return true
     }
-    override fun onDestroy() { end(); super.onDestroy() }
+    override fun onDestroy() { destroying = true; end(); super.onDestroy() }
 }

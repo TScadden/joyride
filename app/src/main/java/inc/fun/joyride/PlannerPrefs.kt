@@ -41,4 +41,21 @@ object PlannerPrefs {
         val index = ModelCatalog.ALL.indexOfFirst { it.id == choice.modelId }
         return if (index >= 0) index + 1 else 0
     }
+
+    // fix4: GPU acceleration opt-in (the llama-bro OpenCL backend).
+    // Default OFF — CPU is the proven path; turning it on routes the
+    // planner's model load through DevicePolicy.Auto (accelerator,
+    // then CPU), and any backend failure falls back to CPU inside
+    // the engine, with the attempts recorded in the load log.
+    private const val KEY_GPU = "gpu"
+
+    fun loadGpu(context: Context): Boolean =
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .getBoolean(KEY_GPU, false)
+
+    fun saveGpu(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_GPU, enabled)
+            .apply()
+    }
 }

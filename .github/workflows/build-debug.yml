@@ -13,6 +13,7 @@ on:
       - local-mod/assistant
       - local-mod/fix2
       - local-mod/fix3
+      - local-mod/fix4
 
 jobs:
   build:

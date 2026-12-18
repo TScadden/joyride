@@ -30,6 +30,7 @@ import android.widget.TextView
 import android.widget.Toast
 import inc.`fun`.joyride.skydive.LocalStatus
 import inc.`fun`.joyride.skydive.ModelCatalog
+import inc.`fun`.joyride.skydive.PendingInstruction
 import inc.`fun`.joyride.skydive.SkydiveForeground
 import inc.`fun`.joyride.skydive.SkydiveWindows
 import inc.`fun`.joyride.skydive.WakeWord
@@ -148,7 +149,7 @@ class RustyVoiceService : Service() {
                         continue
                     }
                     Log.i(TAG, "voice command: '$command'")
-                    handleCommand(command, tts)
+                    handleCommand(command, asr, tts)
                     if (oneshot) break
                     updateNotification("Listening for “Rusty”")
                 }
@@ -237,7 +238,7 @@ class RustyVoiceService : Service() {
         }
     }
 
-    private fun handleCommand(command: String, tts: SherpaTts?) {
+    private fun handleCommand(command: String, asr: SherpaAsr, tts: SherpaTts?) {
         if (command.lowercase() in STOP_PHRASES) {
             if (SkydiveForeground.active != null) {
                 startService(Intent(this, SkydiveForeground::class.java).setAction("stop"))
@@ -248,7 +249,18 @@ class RustyVoiceService : Service() {
             return
         }
         if (SkydiveForeground.active != null) {
-            tts?.speak("A task is already running.")
+            // fix4 (Defect 3b): a spoken instruction during a running
+            // session is acknowledged out loud and QUEUED (one slot)
+            // — never dropped the way "A task is already running"
+            // dropped it in the field. It runs when the current
+            // session ends, and the wait below covers it, so its
+            // outcome is spoken too.
+            val busyChoice = PlannerPrefs.load(this)
+            val queued = PendingInstruction.offer(command, busyChoice.kind,
+                busyChoice.modelId, PlannerPrefs.loadGpu(this))
+            tts?.speak(if (queued) "Still working on it. I'll do that next."
+                else "Still working on it, and one request is already queued.")
+            if (queued) waitAndSpeakOutcome(asr, tts, alreadyRunning = true)
             return
         }
         if (SkydiveWindows.instance == null) {
@@ -268,20 +280,65 @@ class RustyVoiceService : Service() {
         startForegroundService(Intent(this, SkydiveForeground::class.java)
             .putExtra("voice_task", command)
             .putExtra("planner", choice.kind)
-            .putExtra("model", choice.modelId))
-        // The session reports through LocalStatus; wait for it to start,
-        // then for it to finish, and speak the outcome it published.
-        val startDeadline = SystemClock.elapsedRealtime() + 8_000
-        var started = false
-        while (!stopRequested && SystemClock.elapsedRealtime() < startDeadline) {
-            if (LocalStatus.snapshot().running) { started = true; break }
-            Thread.sleep(250)
+            .putExtra("model", choice.modelId)
+            .putExtra("gpu", PlannerPrefs.loadGpu(this)))
+        waitAndSpeakOutcome(asr, tts, alreadyRunning = false)
+    }
+
+    /**
+     * fix4: wait out the running session — and a queued follow-up
+     * session, when one is pending — then speak the outcome the last
+     * session published through LocalStatus. Shared by the
+     * fresh-start path and the busy-queue path, so a queued
+     * instruction's result is spoken exactly like a direct one's.
+     * "Done" means not running AND nothing left queued; the idle
+     * check re-verifies after a settle delay because the
+     * end-of-session restart flips the status within milliseconds.
+     */
+    private fun waitAndSpeakOutcome(asr: SherpaAsr, tts: SherpaTts?, alreadyRunning: Boolean) {
+        var started = alreadyRunning
+        if (!started) {
+            val startDeadline = SystemClock.elapsedRealtime() + 8_000
+            while (!stopRequested && SystemClock.elapsedRealtime() < startDeadline) {
+                if (LocalStatus.snapshot().running) { started = true; break }
+                Thread.sleep(250)
+            }
         }
         if (started) {
-            val deadline = SystemClock.elapsedRealtime() + 240_000
+            val deadline = SystemClock.elapsedRealtime() + 300_000
             while (!stopRequested && SystemClock.elapsedRealtime() < deadline) {
-                if (!LocalStatus.snapshot().running) break
-                Thread.sleep(300)
+                // fix4 (Defect 3b): the Talk button stays live during
+                // the wait — it is the in-session channel for a
+                // follow-up instruction (the wake-word spotter is not
+                // fed while a session runs). One capture: a stop
+                // phrase stops the session; anything else is offered
+                // to the queue and acknowledged out loud.
+                if (talkRequested) {
+                    talkRequested = false
+                    val extra = WakeWord.strip(captureCommand(asr)).trim()
+                    if (extra.isNotBlank()) {
+                        if (extra.lowercase() in STOP_PHRASES) {
+                            startService(Intent(this, SkydiveForeground::class.java)
+                                .setAction("stop"))
+                            tts?.speak("Stopped.")
+                        } else {
+                            val choice = PlannerPrefs.load(this)
+                            val queued = PendingInstruction.offer(extra, choice.kind,
+                                choice.modelId, PlannerPrefs.loadGpu(this))
+                            tts?.speak(if (queued) "Still working on it. I'll do that next."
+                                else "Still working on it, and one request is already queued.")
+                        }
+                    }
+                    continue
+                }
+                val snap = LocalStatus.snapshot()
+                if (!snap.running && PendingInstruction.peek() == null) {
+                    Thread.sleep(1_500)
+                    val again = LocalStatus.snapshot()
+                    if (!again.running && PendingInstruction.peek() == null) break
+                } else {
+                    Thread.sleep(300)
+                }
             }
         }
         val snap = LocalStatus.snapshot()

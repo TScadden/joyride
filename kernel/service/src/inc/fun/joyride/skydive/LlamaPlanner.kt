@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.suhel.llamabro.ContextSize
+import com.suhel.llamabro.DeviceKind
+import com.suhel.llamabro.DevicePolicy
 import com.suhel.llamabro.LlamaBro
 import com.suhel.llamabro.Model
 import com.suhel.llamabro.ModelSource
@@ -50,17 +52,42 @@ import kotlinx.coroutines.runBlocking
  * consumption halts at the next event, and a result that still arrives
  * is discarded here and again at the session's post-plan checkpoint.
  *
+ * fix4: three hardenings from the Dec 18, 2026 field session.
+ * - The micro-batch is set EXPLICITLY ([MICRO_BATCH_SIZE]); fix3 only
+ *   logged the number while the engine silently used its own default.
+ *   The load log now carries the EFFECTIVE placement from the
+ *   engine's LoadReport (device, backend, context, and every device
+ *   attempt that was skipped, with its reason).
+ * - [gpuEnabled] is the opt-in GPU evaluation: on, the load asks the
+ *   engine for its fastest device (NPU → GPU → CPU, falling back with
+ *   the reason logged); off, the CPU is pinned, which is the proven
+ *   path. The OpenCL backend artifact is on the classpath either way.
+ * - [abandon] is honored at generation ENTRY and before the repair
+ *   retry, not just at the next streamed event: a generation orphaned
+ *   by the session's planning timeout must never start a second
+ *   generation (the repair) that re-opens a progress epoch over a
+ *   later session's UI.
+ *
  * plan() blocks; [LocalSession] calls it off the main thread.
  */
 class LlamaPlanner(
     context: Context,
     private val spec: ModelSpec,
     private val modelFile: File,
+    /** fix4: opt-in GPU acceleration (the planner setting). */
+    private val gpuEnabled: Boolean = false,
 ) : LocalPlanner, SessionWarmup, CancellablePlanner {
     private val appContext = context.applicationContext
     private var planCounter = 0L
     private val history = ArrayList<String>()
     private var pendingSummary: String? = null
+
+    /**
+     * fix4: the last observation this planner was shown, the baseline
+     * for the next step's diff view. Per planner instance = per
+     * session (the service builds one planner per session).
+     */
+    private var lastShownObs: Observation? = null
 
     /** fix3: set by [abandon]; an in-flight generation drops its result. */
     @Volatile private var abandoned = false
@@ -104,6 +131,13 @@ class LlamaPlanner(
         var result = try {
             var r = PlanValidator.parseAndValidate(generate(loaded, prompt), obs, planId)
             if (r is PlanValidator.Result.Invalid) {
+                // fix4: a stop/timeout that landed during the first
+                // generation abandons the plan HERE — the repair retry
+                // must not start a second generation for a session
+                // that is already dead (it would re-open a progress
+                // epoch and paint a live "Reading screen" counter
+                // over the failure the user already saw).
+                if (abandoned) throw Abandoned()
                 Log.w(TAG, "llama plan rejected for obs ${obs.obsId}: ${r.errors}")
                 val repair = prompt + "\n\nYour previous reply was rejected by the validator:\n" +
                     r.errors.joinToString("\n") { "- $it" } +
@@ -148,20 +182,51 @@ class LlamaPlanner(
     }
 
     private fun buildPrompt(task: String, obs: Observation): String {
-        val sb = StringBuilder()
-        sb.append("Task: ").append(task).append('\n')
-        sb.append("Progress so far:\n")
-        if (history.isEmpty()) sb.append("(nothing yet)\n")
-        else history.takeLast(MAX_HISTORY).forEach { sb.append(it).append('\n') }
-        sb.append("Current screen observation (JSON):\n")
-        // fix2 (Defect 2b): generation is stateless per step, so the
-        // observation is re-prefilled in full every step and dominates
-        // the prompt. The planner sees a prioritized subset (focused,
-        // editable and tappable nodes first); the session still plans
-        // and verifies against the full tree.
-        sb.append(obs.toJson(PLANNER_NODE_LIMIT).toString()).append('\n')
-        sb.append("Reply with the next plan as one JSON object.")
-        return sb.toString()
+        val head = StringBuilder()
+        head.append("Task: ").append(task).append('\n')
+        head.append("Progress so far:\n")
+        if (history.isEmpty()) head.append("(nothing yet)\n")
+        else history.takeLast(MAX_HISTORY).forEach { head.append(it).append('\n') }
+        head.append("Current screen observation (JSON):\n")
+        val tail = "\nReply with the next plan as one JSON object."
+        val fixedChars = SYSTEM_PROMPT.length + head.length + tail.length
+
+        // fix4 (budget guard): the observation view is chosen and
+        // sized BEFORE generation, against a documented whole-prompt
+        // token budget — never measured after the fact. The full view
+        // descends the node-limit ladder until its estimate fits.
+        val fullLimit = nodeLimitWithinBudget(fixedChars, obs, MAX_PROMPT_TOKENS)
+        val fullJson = obs.toJson(fullLimit).toString()
+        if (fullLimit < PLANNER_NODE_LIMIT) {
+            Log.i(TAG, "llama prompt budget obs=${obs.obsId} node_limit " +
+                "$PLANNER_NODE_LIMIT->$fullLimit est_tokens=" +
+                "${estimateTokens(fixedChars + fullJson.length)}/$MAX_PROMPT_TOKENS")
+        }
+
+        // fix4 (diff observations): after the first step of a session
+        // in the same app, the planner gets the DIFF against the last
+        // observation it was shown — added/changed in full, removed
+        // by id+label, unchanged as compact refs — whenever that is
+        // smaller than the guarded full view and inside the budget.
+        // The first step, an app change, or a churn-heavy step (diff
+        // not smaller) gets the full view. Validation and execution
+        // always use the full current tree; only this view changes.
+        val prev = lastShownObs
+        var viewJson = fullJson
+        var viewKind = "full"
+        if (prev != null && prev.app == obs.app && prev.obsId != obs.obsId) {
+            val diffJson = obs.toDiffJson(prev, PLANNER_NODE_LIMIT).toString()
+            if (diffJson.length < fullJson.length &&
+                estimateTokens(fixedChars + diffJson.length) <= MAX_PROMPT_TOKENS) {
+                viewJson = diffJson
+                viewKind = "diff"
+            }
+        }
+        lastShownObs = obs
+        Log.i(TAG, "llama prompt view obs=${obs.obsId} kind=$viewKind " +
+            "view_chars=${viewJson.length} est_tokens=" +
+            "${estimateTokens(fixedChars + viewJson.length)}")
+        return head.toString() + viewJson + tail
     }
 
     private fun ensureLoaded(): Model {
@@ -188,12 +253,35 @@ class LlamaPlanner(
                         contextSize = ContextSize.Fixed(CONTEXT_TOKENS)
                         threads = threadCount
                         batchSize = BATCH_SIZE
+                        // fix4: the micro-batch is SET here, not just
+                        // logged — fix3's log line claimed 512 while
+                        // the config never carried it, so the engine
+                        // silently used its own default. 1024 doubles
+                        // the previous default while keeping prefill
+                        // progress granularity meaningful; llama-bro's
+                        // own on-phone finding (F10) is that larger
+                        // micro-batches did not help there, and a
+                        // 2048-wide physical batch would report
+                        // progress only once per whole prompt.
+                        microBatchSize = MICRO_BATCH_SIZE
+                        // fix4 GPU evaluation: the setting decides.
+                        // Off pins the CPU (the proven path); on asks
+                        // for the fastest device that loads and the
+                        // engine falls back with its reasons recorded
+                        // in the LoadReport attempts logged below.
+                        devicePolicy = if (gpuEnabled) DevicePolicy.Auto
+                            else DevicePolicy.Only(DeviceKind.Cpu)
                     }
                 }
+                val report = model.loadReport
                 Log.i(TAG, "llama load model=${spec.id} " +
                     "ms=${SystemClock.elapsedRealtime() - start} threads=$threadCount " +
-                    "batch=$BATCH_SIZE ubatch=$MICRO_BATCH_DEFAULT ctx=$CONTEXT_TOKENS " +
-                    "device=${model.loadReport.deviceName} backend=${model.loadReport.backend}")
+                    "batch=$BATCH_SIZE ubatch=$MICRO_BATCH_SIZE ctx=$CONTEXT_TOKENS " +
+                    "device=${report.deviceName} backend=${report.backend} " +
+                    "device_kind=${report.device} ctx_effective=${report.contextSize} " +
+                    "ctx_reason=${report.contextReason} speculative=${report.speculative} " +
+                    "gpu_setting=$gpuEnabled " +
+                    "attempts=${report.attempts.joinToString("; ") { "${it.kind}:${it.reason}" }}")
                 model
             }
             PlannerProgress.loadDone(epoch)
@@ -206,6 +294,12 @@ class LlamaPlanner(
 
     /** One generation; returns the raw reply text. Timings are logged. */
     private fun generate(model: Model, userPrompt: String): String = runBlocking {
+        // fix4: never OPEN a generation for a dead session. A plan
+        // call orphaned by the planning timeout reaches its repair
+        // retry (or any second generation) only through here, and a
+        // fresh beginGeneration would mint a new progress epoch and
+        // resurrect a live counter over a later session.
+        if (abandoned) throw Abandoned()
         val request = ChatRequest {
             messages = listOf(Message.system(SYSTEM_PROMPT), Message.user(userPrompt))
             responseFormat = ResponseFormat.JsonSchema(PLAN_SCHEMA, "action_plan")
@@ -228,7 +322,7 @@ class LlamaPlanner(
         // (abandon) halts consumption at the next event; the native
         // request is cancelled with the flow, and any result that
         // still lands is dropped by plan() and the session checkpoint.
-        val epoch = PlannerProgress.beginGeneration()
+        val epoch = PlannerProgress.beginGeneration(MICRO_BATCH_SIZE)
         try {
             model.chat(request).collect { event ->
                 if (abandoned) throw Abandoned()
@@ -289,6 +383,7 @@ class LlamaPlanner(
         PlannerProgress.endGeneration(epoch, stats)
         Log.i(TAG, "llama gen ms=$genMs prompt_tokens=$promptTotal " +
             "processed=$promptProcessed cached=$promptCached prefill_ms=$prefillMs " +
+            "prompt_tps=${t?.promptPerSecond ?: 0.0} " +
             "ttft_ms=$ttftMs predicted=${stats.decodeTokens} decode_tps=$decodeTps " +
             "finish=$finishReason")
         text.toString()
@@ -312,19 +407,62 @@ class LlamaPlanner(
         // fix3: the logical batch for prompt processing — llama.cpp's
         // own default (2048), up from llama-bro's phone default of
         // 512, so a multi-thousand-token prompt is offered to the
-        // engine in fewer, larger batches. The physical micro-batch
-        // stays at llama-bro's 512: its own on-phone measurements
-        // (llama-bro finding F10) found bigger micro-batches did not
-        // help. Thread count is NOT a constant anymore: it comes from
-        // ThreadPolicy (the device's performance-core count).
+        // engine in fewer, larger batches. Thread count is NOT a
+        // constant anymore: it comes from ThreadPolicy (the device's
+        // performance-core count).
         private const val BATCH_SIZE = 2048
-        private const val MICRO_BATCH_DEFAULT = 512
+        // fix4: the physical micro-batch, now actually passed to the
+        // engine (fix3 logged 512 without setting it). 1024 doubles
+        // the previous implicit default; llama-bro's own on-phone
+        // finding (F10) is that larger micro-batches did not help on
+        // its test phone, and at the full 2048 the engine would
+        // report prefill progress only once per whole prompt — the
+        // frozen-counter failure of Dec 18, 2026 by design. This is
+        // the value the progress label's batch count is computed
+        // from, so what the user sees and what the engine runs agree.
+        private const val MICRO_BATCH_SIZE = 1024
         // fix2: plans are at most 6 short actions; 384 tokens is ample
         // headroom and caps the worst-case step. The closing-brace stop
         // still ends most generations far earlier.
         private const val MAX_OUTPUT_TOKENS = 384
         private const val MAX_HISTORY = 6
         private const val PLANNER_NODE_LIMIT = 120
+        // fix4 (prefill budget guard): no step's whole prompt —
+        // system prompt, task, history, observation — may exceed this
+        // estimated token count. 4096 is half the 8192 context (the
+        // rest stays free for the reply and the engine's cache), and
+        // it is enforced BEFORE generation by descending
+        // [NODE_LIMIT_LADDER]; a monster prompt degrades to the
+        // focused/editable/tappable core instead of being fed whole.
+        private const val MAX_PROMPT_TOKENS = 4096
+        private val NODE_LIMIT_LADDER = listOf(120, 80, 50, 30)
+
+        /**
+         * Rough token estimate for budgeting: ~3 chars per token for
+         * the compact-JSON + English mix these prompts are made of.
+         * fix3 measured ~3.3 chars/token on real prompts; 3 overestimates
+         * the token count slightly, which is the safe side of a budget.
+         */
+        internal fun estimateTokens(chars: Int): Int = (chars + 2) / 3
+
+        /**
+         * fix4 budget guard, pure: the largest ladder node limit whose
+         * serialized full view keeps the whole prompt (whose fixed
+         * part is [fixedPromptChars] chars) within [maxTokens]
+         * estimated tokens. The ladder's floor applies when even the
+         * smallest view is over — the core nodes still go out.
+         */
+        internal fun nodeLimitWithinBudget(
+            fixedPromptChars: Int,
+            obs: Observation,
+            maxTokens: Int,
+        ): Int {
+            for (limit in NODE_LIMIT_LADDER) {
+                val total = estimateTokens(fixedPromptChars + obs.toJson(limit).toString().length)
+                if (total <= maxTokens) return limit
+            }
+            return NODE_LIMIT_LADDER.last()
+        }
 
         // Authored to the §2.1 protocol as implemented by LocalTree /
         // ActionPlan (SCOPE.md ships no verbatim prompt; see class doc).
@@ -340,6 +478,7 @@ Each action is one of:
 {"op":"key","key":"enter_safe"} - keys: enter_safe, back, home, delete, tab
 {"op":"scroll","dir":"down"} or {"op":"swipe","dir":"up"} - dir is "up" or "down"
 {"op":"expect","any_change":true} - placed after an action, verifies the screen changed; variants: "window_change":true, "text_present":"..."
+After the first screen of a task, the observation may be a DIFF against the previous screen, marked "diff_from_previous":true. In a diff, "added" and "changed" list nodes in full with their CURRENT ids; "removed" lists nodes that are gone (their ids are from the previous screen — do not use them); "unchanged" lists the other current nodes compactly (id, text/desc when present, actions; bounds omitted because they did not change). Every id in "added", "changed", and "unchanged" is a current-screen id you can act on. "unchanged" may be capped ("unchanged_omitted" says how many more unchanged nodes exist beyond the ones listed).
 Rules:
 - Reference nodes only by ids present in the observation. Never tap a node marked "password":true.
 - Batch actions that belong together (tap a field, type, press enter_safe) and put an expect after the last one.

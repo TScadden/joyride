@@ -34,20 +34,32 @@ object LocalApps {
         return null
     }
 
-    /** Fire the launch intent for [label]. False when it cannot resolve. */
-    fun open(ax: SkydiveWindows, label: String): Boolean {
+    /**
+     * fix4: the package [label] resolves to, or null. Split out of
+     * [open] because open_app verification (LocalSession) needs the
+     * target package too: since fix4, an open is only verified when
+     * this package is the foreground window — the fix for the
+     * Dec 18, 2026 false negative where a cold app's 2.9 s launch was
+     * declared failed by a generic tree-change check at 135 ms.
+     */
+    fun resolvePackage(ax: SkydiveWindows, label: String): String? {
         val pm = ax.packageManager
         // Packages the stub already knows resolve without a label query.
         for (pkg in StubPlanner.targetPackages(label)) {
-            pm.getLaunchIntentForPackage(pkg)?.let { return launch(ax, it) }
+            if (pm.getLaunchIntentForPackage(pkg) != null) return pkg
         }
         val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = runCatching { pm.queryIntentActivities(query, 0) }.getOrDefault(emptyList())
         val candidates = resolved.map {
             it.loadLabel(pm).toString() to it.activityInfo.packageName
         }
-        val pkg = matchLabel(label, candidates) ?: return false
-        val intent = pm.getLaunchIntentForPackage(pkg) ?: return false
+        return matchLabel(label, candidates)
+    }
+
+    /** Fire the launch intent for [label]. False when it cannot resolve. */
+    fun open(ax: SkydiveWindows, label: String): Boolean {
+        val pkg = resolvePackage(ax, label) ?: return false
+        val intent = ax.packageManager.getLaunchIntentForPackage(pkg) ?: return false
         return launch(ax, intent)
     }
 

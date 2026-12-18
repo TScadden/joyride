@@ -11,7 +11,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import kotlin.coroutines.resume
 
@@ -305,16 +304,28 @@ internal class LocalSession(
             // message naming the PHASE that ate the budget (fix3).
             // Live progress rides the session phase ticker above.
             val statsBefore = PlannerProgress.lastStats
-            val plan = withTimeoutOrNull(PLAN_TIMEOUT_MS) {
-                withContext(Dispatchers.Default) { planner.plan(task, obs) }
-            }
+            // fix4: the plan call runs through PlanCall (an async
+            // child whose await is cancellation-responsive), so the
+            // 60 s bound lands ON TIME even though the native
+            // generation underneath cannot be interrupted — the old
+            // withContext shape only "timed out" when the generation
+            // happened to return, which is how a field step sailed to
+            // 112 s under a 60 s bound. On timeout the message is
+            // read from the phase state FIRST (it names the phase and
+            // its counts), then the generation is abandoned and its
+            // progress epoch invalidated: the orphan can neither move
+            // this session's UI nor open a repair generation over the
+            // next one, and the pill dies with the step.
+            val plan = PlanCall.run(scope, PLAN_TIMEOUT_MS) { planner.plan(task, obs) }
             if (plan == null) {
                 if (control.stopped) {
                     terminate(SessionControl.Kind.STOPPED, stoppedDetail())
                     return
                 }
-                finish(PlannerProgress.timeoutMessage(PLAN_TIMEOUT_MS, plannerLabel),
-                    failed = true)
+                val message = PlannerProgress.timeoutMessage(PLAN_TIMEOUT_MS, plannerLabel)
+                (planner as? CancellablePlanner)?.abandon()
+                PlannerProgress.invalidate()
+                finish(message, failed = true)
                 return
             }
             // fix3 CHECKPOINT (the emergency-brake guarantee): a stop
@@ -340,7 +351,7 @@ internal class LocalSession(
                 "nodes=${obs.nodes.size} truncated=${obs.truncated} serialize=${serializeMs}ms plan=${planMs}ms " +
                 (if (freshStats != null) "prefill=${freshStats.prefillMs}ms ttft=${freshStats.ttftMs}ms " +
                     "prompt_tokens=${freshStats.promptTotalTokens} cached=${freshStats.cachedTokens} " +
-                    "decode_tps=${freshStats.decodeTps} " else "") +
+                    "prompt_tps=${freshStats.promptTps} decode_tps=${freshStats.decodeTps} " else "") +
                 "plan_id=${plan.planId} actions=${plan.actions.size} done=${plan.done} say='${plan.say}'")
             if (plan.say.isNotBlank()) stage("Thinking", plan.say)
             if (plan.forObs != obs.obsId) {
@@ -487,12 +498,40 @@ internal class LocalSession(
             }
             stage("Acting", describe(action, obs))
             val dispatchStart = SystemClock.elapsedRealtime()
+            // fix4 (Defect 1): open_app verifies itself inline (the
+            // foreground wait below) and skips the generic expect
+            // check after the dispatch — that check is the one that
+            // failed a successful cold launch at 135 ms.
+            var verifiedInline = false
             when (action.op) {
                 "open_app" -> {
+                    val targetPkg = LocalApps.resolvePackage(ax, action.text)
                     val ok = LocalApps.open(ax, action.text)
                     logi("local action op=open_app label='${action.text}' ok=$ok " +
+                        "target=$targetPkg " +
                         "dispatch=${SystemClock.elapsedRealtime() - dispatchStart}ms")
                     if (!ok) return "open_failed"
+                    if (targetPkg != null) {
+                        // Success means exactly one thing: the target
+                        // package is the foreground window. A cold
+                        // launch takes seconds to get there, so wait
+                        // it out (bounded) instead of sampling once.
+                        val waitStart = SystemClock.elapsedRealtime()
+                        owner.observe()
+                        val front = ForegroundWait.await(
+                            foreground = {
+                                LocalCapture.capture(ax, owner, before.obsId, "ok")?.app
+                            },
+                            target = targetPkg,
+                            nowMs = { SystemClock.elapsedRealtime() },
+                        )
+                        logi("local open verify target=$targetPkg ok=$front " +
+                            "wait=${SystemClock.elapsedRealtime() - waitStart}ms")
+                        if (!front) return "open_failed"
+                        verifiedInline = true
+                        LocalCapture.capture(ax, owner, before.obsId, "ok")
+                            ?.let { before = it }
+                    }
                 }
                 "type" -> {
                     val failure = typeText(action, obs)
@@ -511,7 +550,9 @@ internal class LocalSession(
                     if (!ok) return "interrupted"
                 }
             }
-            if (action.expect.kind != Expect.Kind.NONE) {
+            if (verifiedInline) {
+                // open_app: verified by the foreground wait above.
+            } else if (action.expect.kind != Expect.Kind.NONE) {
                 val verifyStart = SystemClock.elapsedRealtime()
                 val after = awaitObservation(before, action.expect.kind)
                 val verified = after != null && TreeDiff.verify(action.expect, before, after)

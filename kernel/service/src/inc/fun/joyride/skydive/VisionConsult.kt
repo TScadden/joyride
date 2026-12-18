@@ -121,6 +121,15 @@ internal class LlamaVisionConsult(
                 ) {
                     contextSize = ContextSize.Fixed(CONTEXT_TOKENS)
                     threads = threadCount
+                    // fix4: the CPU is pinned here on purpose. The
+                    // OpenCL backend artifact joined the classpath
+                    // for the PLANNER's opt-in GPU setting; with the
+                    // library-default policy (Auto) this load could
+                    // silently move to the GPU too, and the vision
+                    // path must not change behavior — or take on the
+                    // GPU's failure modes — behind a planner setting.
+                    devicePolicy = com.suhel.llamabro.DevicePolicy.Only(
+                        com.suhel.llamabro.DeviceKind.Cpu)
                 }
             }
             Log.i(TAG, "vision load model=${spec.id} ms=${SystemClock.elapsedRealtime() - start} " +

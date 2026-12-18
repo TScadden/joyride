@@ -163,7 +163,17 @@ class RustyAssistSession(context: Context) : VoiceInteractionSession(context) {
             return
         }
         if (SkydiveForeground.active != null) {
-            Toast.makeText(context, "A task is already running.", Toast.LENGTH_SHORT).show()
+            // fix4 (Defect 3b): queue the typed task behind the
+            // running session instead of dropping it, and say so.
+            val busyChoice = PlannerPrefs.load(context)
+            val queued = inc.`fun`.joyride.skydive.PendingInstruction.offer(
+                task, busyChoice.kind, busyChoice.modelId,
+                PlannerPrefs.loadGpu(context))
+            Toast.makeText(context,
+                if (queued) "Still working on it — queued to run next."
+                else "Still working on it — one request is already queued.",
+                Toast.LENGTH_LONG).show()
+            hide()
             return
         }
         // fix2: the shared planner choice (PlannerPrefs), resolved the
@@ -180,7 +190,8 @@ class RustyAssistSession(context: Context) : VoiceInteractionSession(context) {
         context.startForegroundService(Intent(context, SkydiveForeground::class.java)
             .putExtra("assist_task", task)
             .putExtra("planner", choice.kind)
-            .putExtra("model", choice.modelId))
+            .putExtra("model", choice.modelId)
+            .putExtra("gpu", PlannerPrefs.loadGpu(context)))
         hide()
     }
 }

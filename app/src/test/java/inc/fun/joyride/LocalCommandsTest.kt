@@ -77,6 +77,53 @@ class LocalCommandsTest {
             LocalCommands.resolve("tap 99", observation, 1))
     }
 
+    // fix4 (Defect 3a): ordinals count the TAPPABLE nodes in reading
+    // order — the field case was a Messages list and "click the
+    // first one". Node 1 is the window root and never counts.
+    private fun conversationList() = obs(listOf(
+        node(1),
+        node(2, text = "Alice", clickable = true),
+        node(3, text = "Header"), // not tappable: skipped by ordinals
+        node(4, text = "Bob", clickable = true),
+        node(5, text = "Carol", clickable = true),
+    ))
+
+    @Test fun tapFirstOneResolvesToTheFirstTappable() {
+        val action = handled("click the first one", conversationList()).plan.actions.single()
+        assertEquals("tap", action.op)
+        assertEquals(2, action.node)
+    }
+
+    @Test fun tapSecondOneSkipsNonTappableNodes() {
+        val action = handled("tap the second one", conversationList()).plan.actions.single()
+        assertEquals(4, action.node)
+    }
+
+    @Test fun tapLastOneResolvesToTheFinalTappable() {
+        val action = handled("press the last one", conversationList()).plan.actions.single()
+        assertEquals(5, action.node)
+        val bare = handled("tap last", conversationList()).plan.actions.single()
+        assertEquals(5, bare.node)
+    }
+
+    @Test fun ordinalPastTheEndGoesToThePlanner() {
+        assertEquals(LocalCommands.Resolution.NeedsPlanner,
+            LocalCommands.resolve("tap the fourth one", conversationList(), 1))
+        assertEquals(LocalCommands.Resolution.NeedsPlanner,
+            LocalCommands.resolve("tap the first one", obs(listOf(node(1))), 1))
+    }
+
+    @Test fun ordinalPhraseInsideALabelIsNotStolen() {
+        // Anchored pattern: "first" as part of a longer label phrase
+        // still belongs to the label matcher, not the ordinal path.
+        val observation = obs(listOf(
+            node(1),
+            node(2, text = "First National Bank", clickable = true),
+        ))
+        val action = handled("tap the first national bank", observation).plan.actions.single()
+        assertEquals(2, action.node)
+    }
+
     @Test fun tapByLabelMatchesTextAndDesc() {
         val observation = obs(listOf(
             node(1, text = "Home"),

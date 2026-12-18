@@ -48,10 +48,21 @@ object PlannerProgress {
         val finishReason: String,
     ) {
         val promptTotalTokens get() = promptTokens + cachedTokens
+
+        /** fix4: effective prefill rate of this generation, tok/s. */
+        val promptTps: Double
+            get() = if (prefillMs > 0) promptTokens * 1000.0 / prefillMs else 0.0
     }
 
     /** Injectable monotonic clock (ms); tests drive a fake one. */
     internal var nowMs: () -> Long = { System.nanoTime() / 1_000_000 }
+
+    /** fix4: publish a prefill update at least this many tokens apart… */
+    private const val PUBLISH_MIN_TOKENS = 16
+    /** …or this many ms apart, whichever comes first. */
+    private const val PUBLISH_MIN_MS = 200L
+    /** fix4: a prefill count unmoved for this long is labeled stalled. */
+    private const val STALL_LABEL_MS = 5_000L
 
     @Volatile private var epoch = 0
 
@@ -73,6 +84,24 @@ object PlannerProgress {
 
     @Volatile var promptCached: Int = 0
         private set
+
+    // fix4: progress-event coalescing + stall honesty. The engine's
+    // prompt-progress events can arrive per token; publishing every
+    // one into shared state (and the UI surfaces polling it) is work
+    // the prefill path should not pay per token, so events are held
+    // in these latest-value fields and published at most every
+    // [PUBLISH_MIN_TOKENS] tokens or [PUBLISH_MIN_MS] ms. Separately,
+    // [lastAdvanceMs] records when the published count last MOVED:
+    // the Dec 18, 2026 field run froze at 603/1591 for 46+ s, and a
+    // frozen number reads as a hang — the label now says "stalled Ns"
+    // and names the engine batch the count is waiting on instead.
+    @Volatile private var latestProcessed = 0
+    @Volatile private var latestTotal = 0
+    @Volatile private var latestCached = 0
+    @Volatile private var lastPublishMs = 0L
+    @Volatile private var lastAdvanceMs = 0L
+    /** The engine's prompt micro-batch (tokens), for the batch label. */
+    @Volatile private var batchTokens = 0
 
     /** Tokens generated so far by the in-flight generation. */
     @Volatile var tokens: Int = 0
@@ -131,8 +160,12 @@ object PlannerProgress {
 
     // --- Generation -----------------------------------------------------------
 
-    /** Begin a generation: PREFILL until the first token lands. */
-    fun beginGeneration(): Int {
+    /**
+     * Begin a generation: PREFILL until the first token lands.
+     * [ubatchTokens] is the engine's prompt micro-batch size, used
+     * only to label which batch the prefill is inside (fix4).
+     */
+    fun beginGeneration(ubatchTokens: Int = 0): Int {
         val e = nextEpoch()
         phase = Phase.PREFILL
         generationStartMs = nowMs()
@@ -140,17 +173,45 @@ object PlannerProgress {
         promptProcessed = 0
         promptTotal = 0
         promptCached = 0
+        latestProcessed = 0
+        latestTotal = 0
+        latestCached = 0
+        batchTokens = ubatchTokens
+        lastPublishMs = generationStartMs
+        lastAdvanceMs = generationStartMs
         tokens = 0
         return e
     }
 
-    /** llama.cpp prompt-progress: the prompt is evaluated in batches. */
+    /**
+     * llama.cpp prompt-progress: the prompt is evaluated in batches.
+     * fix4: events are COALESCED — the newest values are always kept,
+     * but the published counters move at most every
+     * [PUBLISH_MIN_TOKENS] new tokens or [PUBLISH_MIN_MS] ms (the
+     * final event, and the first one, always publish). The published
+     * count is what the label and the timeout message read.
+     */
     fun onPromptProgress(e: Int, processed: Int, total: Int, cached: Int) {
         if (e != epoch || phase != Phase.PREFILL) return
+        latestProcessed = processed
+        if (total > 0) latestTotal = total
+        latestCached = cached
+        val now = nowMs()
+        val due = processed - promptProcessed >= PUBLISH_MIN_TOKENS ||
+            now - lastPublishMs >= PUBLISH_MIN_MS ||
+            (promptProcessed == 0 && processed > 0) ||
+            (latestTotal > 0 && processed >= latestTotal)
+        if (!due) return
+        if (processed > promptProcessed) lastAdvanceMs = now
         promptProcessed = processed
-        if (total > 0) promptTotal = total
+        if (latestTotal > 0) promptTotal = latestTotal
         promptCached = cached
+        lastPublishMs = now
     }
+
+    /** Milliseconds since the published prefill count last advanced. */
+    fun prefillStallMs(): Long =
+        if (phase == Phase.PREFILL && promptProcessed > 0) nowMs() - lastAdvanceMs else 0
 
     /** One generated token; the first one ends PREFILL and starts DECODE. */
     fun onToken(e: Int) {
@@ -215,7 +276,21 @@ object PlannerProgress {
             Phase.PREFILL -> buildString {
                 append("Reading screen")
                 if (promptTotal > 0) append(" · $promptProcessed/$promptTotal tokens")
+                // fix4: the batch structure, when the engine's
+                // micro-batch is known — progress inside one batch is
+                // invisible by construction (the engine reports at
+                // batch boundaries), so the label names the batch
+                // instead of letting a frozen count read as a hang.
+                if (batchTokens > 0 && promptTotal > 0) {
+                    val batches = (promptTotal + batchTokens - 1) / batchTokens
+                    val current = minOf(batches, promptProcessed / batchTokens + 1)
+                    append(" · batch $current of $batches")
+                }
                 append(" · ${secs}s")
+                // fix4: a count that has not moved in a while says
+                // so, with the wait's own duration.
+                val stallMs = prefillStallMs()
+                if (stallMs >= STALL_LABEL_MS) append(" · stalled ${stallMs / 1000}s")
             }
             Phase.DECODE -> "Writing plan · $tokens tokens · ${secs}s"
         }

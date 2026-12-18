@@ -118,6 +118,16 @@ data class Observation(
 
     fun toJson(): JSONObject = toJson(nodes.size)
 
+    /** Planner-priority rank: lower wins when a view must be capped. */
+    private fun plannerRank(n: TreeNodeData): Int = when {
+        n.id == focusedNode -> 0
+        n.editable -> 1
+        n.clickable || n.longClickable -> 2
+        n.scrollable -> 3
+        n.checkable -> 4
+        else -> 5
+    }
+
     /**
      * Serialize at most [nodeLimit] nodes for the planner prompt
      * (fix2): when the tree is bigger than the budget, interactive
@@ -128,17 +138,7 @@ data class Observation(
      */
     fun toJson(nodeLimit: Int): JSONObject {
         val selected = if (nodes.size <= nodeLimit) nodes else {
-            val rank = { n: TreeNodeData ->
-                when {
-                    n.id == focusedNode -> 0
-                    n.editable -> 1
-                    n.clickable || n.longClickable -> 2
-                    n.scrollable -> 3
-                    n.checkable -> 4
-                    else -> 5
-                }
-            }
-            nodes.sortedBy(rank).take(nodeLimit).sortedBy { it.id }
+            nodes.sortedBy { plannerRank(it) }.take(nodeLimit).sortedBy { it.id }
         }
         return JSONObject()
             .put("obs_id", obsId)
@@ -149,6 +149,61 @@ data class Observation(
             .put("tree_truncated", truncated || selected.size < nodes.size)
             .put("screenshot", JSONObject.NULL)
             .put("last_result", JSONObject().put("status", lastResult))
+    }
+
+    /**
+     * fix4: serialize this observation as a DIFF against [prev] (same
+     * app — the caller checks), for the planner prompt. Added and
+     * changed nodes carry their full current JSON; removed nodes are
+     * identified by their previous id and label; unchanged nodes
+     * collapse to compact refs (id, label, actions — no bounds),
+     * rank-capped at [unchangedLimit] with the omitted count stated.
+     * Every id in added/changed/unchanged is a CURRENT id, so plans
+     * against this view validate and execute against the full tree.
+     */
+    fun toDiffJson(prev: Observation, unchangedLimit: Int): JSONObject {
+        val delta = TreeDiffer.diff(prev, this)
+        val keptUnchanged = delta.unchanged
+            .sortedBy { plannerRank(it) }.take(unchangedLimit).sortedBy { it.id }
+        val omitted = delta.unchanged.size - keptUnchanged.size
+        fun full(nodes: List<TreeNodeData>) =
+            JSONArray().also { array -> nodes.forEach { array.put(it.toJson()) } }
+        val removed = JSONArray().also { array ->
+            delta.removed.forEach { n ->
+                val entry = JSONObject().put("id", n.id)
+                if (n.text.isNotEmpty()) entry.put("text", n.text)
+                if (n.desc.isNotEmpty()) entry.put("desc", n.desc)
+                array.put(entry)
+            }
+        }
+        val unchanged = JSONArray().also { array ->
+            keptUnchanged.forEach { n ->
+                val actions = JSONArray()
+                if (n.clickable) actions.put("click")
+                if (n.longClickable) actions.put("long_click")
+                if (n.scrollable) actions.put("scroll")
+                if (n.editable) actions.put("set_text")
+                val entry = JSONObject().put("id", n.id).put("actions", actions)
+                if (n.text.isNotEmpty()) entry.put("text", n.text)
+                if (n.desc.isNotEmpty()) entry.put("desc", n.desc)
+                array.put(entry)
+            }
+        }
+        val json = JSONObject()
+            .put("obs_id", obsId)
+            .put("window_gen", windowGen)
+            .put("app", app)
+            .put("diff_from_previous", true)
+            .put("added", full(delta.added))
+            .put("changed", full(delta.changed))
+            .put("removed", removed)
+            .put("unchanged", unchanged)
+            .put("focused_node", focusedNode)
+            .put("tree_truncated", truncated)
+            .put("screenshot", JSONObject.NULL)
+            .put("last_result", JSONObject().put("status", lastResult))
+        if (omitted > 0) json.put("unchanged_omitted", omitted)
+        return json
     }
 }
 
@@ -239,6 +294,85 @@ data class Expect(val kind: Kind, val text: String = "") {
             json.has("text_present") -> Expect(Kind.TEXT_PRESENT, json.optString("text_present"))
             else -> NONE
         }
+    }
+}
+
+/**
+ * fix4: the planner-view delta between two observations of the same
+ * app. [added] / [changed] / [unchanged] carry CURRENT nodes (their
+ * ids resolve against the current full tree at validation and
+ * execution time — execution never sees the diff); [removed] carries
+ * the PREVIOUS nodes that no longer exist. [unchanged] nodes are
+ * serialized compactly (id, label, actions — no bounds: they did not
+ * change, and node-id actions never need them).
+ */
+data class TreeDelta(
+    val added: List<TreeNodeData>,
+    val changed: List<TreeNodeData>,
+    val removed: List<TreeNodeData>,
+    val unchanged: List<TreeNodeData>,
+) {
+    /** Nothing moved at all: the diff is just the unchanged refs. */
+    val isQuiet: Boolean get() = added.isEmpty() && changed.isEmpty() && removed.isEmpty()
+}
+
+/**
+ * fix4: observation diffing for the planner prompt. Prefill pays for
+ * every token of every step, and after the first step of a session
+ * most of the tree is identical to the previous one — re-sending it
+ * whole was the structural half of the prefill wall (the other half
+ * is engine throughput). The differ pairs nodes across observations
+ * deterministically:
+ *
+ *  1. exact signature match → unchanged;
+ *  2. same role + same label → the same control, moved or restated
+ *     (changed) — label pairing runs BEFORE bounds pairing because
+ *     the common case is a list: a new row at the top shifts every
+ *     row below it, and position pairing would mislabel each
+ *     shifted row as a different control;
+ *  3. same role + same bounds → the same control, new label/state
+ *     (changed);
+ *  4. unpaired current nodes → added; unpaired previous → removed.
+ *
+ * Duplicate identical controls pair in reading order. A pairing
+ * mistake can only mislabel a node as changed vs added/removed —
+ * every entry still carries the CURRENT node's full state, so the
+ * planner's view of the current screen is never wrong, only the
+ * change annotation is.
+ */
+object TreeDiffer {
+    fun diff(prev: Observation, current: Observation): TreeDelta {
+        val pool = prev.nodes.toMutableList()
+        val unchanged = ArrayList<TreeNodeData>()
+        val changed = ArrayList<TreeNodeData>()
+        val added = ArrayList<TreeNodeData>()
+        val unpaired = ArrayList<TreeNodeData>()
+        for (node in current.nodes) {
+            val idx = pool.indexOfFirst { it.signature() == node.signature() }
+            if (idx >= 0) {
+                pool.removeAt(idx)
+                unchanged += node
+            } else {
+                unpaired += node
+            }
+        }
+        for (node in unpaired) {
+            val byLabel = pool.indexOfFirst {
+                it.role == node.role && it.text == node.text && it.desc == node.desc &&
+                    (it.text.isNotEmpty() || it.desc.isNotEmpty())
+            }
+            val idx = if (byLabel >= 0) byLabel else pool.indexOfFirst {
+                it.role == node.role && it.left == node.left && it.top == node.top &&
+                    it.right == node.right && it.bottom == node.bottom
+            }
+            if (idx >= 0) {
+                pool.removeAt(idx)
+                changed += node
+            } else {
+                added += node
+            }
+        }
+        return TreeDelta(added, changed, pool.toList(), unchanged)
     }
 }
 

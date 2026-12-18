@@ -26,6 +26,7 @@ import inc.`fun`.joyride.skydive.BenchmarkTasks
 import inc.`fun`.joyride.skydive.LocalStatus
 import inc.`fun`.joyride.skydive.ModelCatalog
 import inc.`fun`.joyride.skydive.ModelSpec
+import inc.`fun`.joyride.skydive.PendingInstruction
 import inc.`fun`.joyride.skydive.SkydiveForeground
 import inc.`fun`.joyride.skydive.SkydiveWindows
 import kotlinx.coroutines.CoroutineScope
@@ -63,6 +64,7 @@ class LocalActivity : Activity() {
     private lateinit var modelStatus: TextView
     private lateinit var downloadButton: Button
     private lateinit var downloadProgress: ProgressBar
+    private lateinit var gpuButton: Button
     private lateinit var assistantStatus: TextView
     private lateinit var assistantButton: Button
     private lateinit var visionStatus: TextView
@@ -83,6 +85,7 @@ class LocalActivity : Activity() {
     // comes back — never re-read from the spinner after an async gap.
     private var pendingPlannerKind: String? = null
     private var pendingModelId: String? = null
+    private var pendingGpu = false
     // fix2: per-section download errors, kept on screen (with a Retry
     // button) instead of evaporating into a toast.
     private var modelError: String? = null
@@ -215,6 +218,18 @@ class LocalActivity : Activity() {
             visibility = View.GONE
         }
         root.spaced(downloadProgress, topDp = 6)
+        // fix4: GPU acceleration opt-in. Default off (CPU is the
+        // proven path); on routes the planner's load through the
+        // engine's accelerator policy with automatic CPU fallback.
+        gpuButton = Button(this).apply {
+            setOnClickListener {
+                PlannerPrefs.saveGpu(this@LocalActivity,
+                    !PlannerPrefs.loadGpu(this@LocalActivity))
+                refreshGpuUi()
+            }
+        }
+        root.spaced(gpuButton, topDp = 6)
+        refreshGpuUi()
 
         // --- Voice (Phase 4): models, wake word toggle, talk now. ---
         root.spaced(sectionHeader("Voice"), topDp = 20)
@@ -339,6 +354,13 @@ class LocalActivity : Activity() {
         logView.text = if (snap.log.isEmpty()) "No session yet this launch."
             else snap.log.joinToString("\n")
         logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /** fix4: the GPU toggle's label mirrors the saved setting. */
+    private fun refreshGpuUi() {
+        if (!::gpuButton.isInitialized) return
+        gpuButton.text = "GPU acceleration: " +
+            if (PlannerPrefs.loadGpu(this)) "on" else "off"
     }
 
     private fun refreshModelUi() {
@@ -656,7 +678,22 @@ class LocalActivity : Activity() {
 
     private fun start() {
         if (SkydiveForeground.active != null) {
-            Toast.makeText(this, "A session is already running.", Toast.LENGTH_SHORT).show()
+            // fix4 (Defect 3b): a typed instruction during a running
+            // session is QUEUED, never dropped — it runs when the
+            // current session ends, and the user is told so. The
+            // planner choice is captured now, with the text.
+            val text = taskInput.text?.toString().orEmpty()
+            if (text.isNotBlank()) {
+                val choice = PlannerPrefs.load(this)
+                val queued = PendingInstruction.offer(text, choice.kind, choice.modelId,
+                    PlannerPrefs.loadGpu(this))
+                Toast.makeText(this,
+                    if (queued) "Still working on it — queued to run next."
+                    else "Still working on it — one request is already queued.",
+                    Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(this, "A session is already running.", Toast.LENGTH_SHORT).show()
+            }
             return
         }
         if (SkydiveWindows.instance == null) {
@@ -679,6 +716,7 @@ class LocalActivity : Activity() {
         // is an async gap across which the spinner must not be re-read.
         pendingPlannerKind = if (spec == null) "stub" else "llama"
         pendingModelId = spec?.id
+        pendingGpu = PlannerPrefs.loadGpu(this)
         val manager = getSystemService(MediaProjectionManager::class.java)!!
         val prompt = if (Build.VERSION.SDK_INT >= 34) {
             manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
@@ -716,6 +754,7 @@ class LocalActivity : Activity() {
             .putExtra("local_task", taskInput.text.toString())
             .putExtra("planner", choice.kind)
             .putExtra("model", choice.modelId)
+            .putExtra("gpu", pendingGpu)
             .putExtra("benchmark", pendingBenchmark))
         finish()
     }
