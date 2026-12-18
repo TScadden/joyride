@@ -112,8 +112,8 @@ object LocalCommands {
         TAP_ORDINAL.find(text)?.let { match ->
             val word = match.groupValues[1].lowercase()
             val tappable = obs.nodes.drop(1).filter { it.clickable }
-            val node = if (word == "last") tappable.lastOrNull()
-                else tappable.getOrNull(ORDINALS.getValue(word) - 1)
+            val node = (if (word == "last") tappable.lastOrNull()
+                else tappable.getOrNull(ORDINALS.getValue(word) - 1))
                 ?: return Resolution.NeedsPlanner
             val name = node.text.ifBlank { node.desc }.ifBlank { "target ${node.id}" }
             return handled(
