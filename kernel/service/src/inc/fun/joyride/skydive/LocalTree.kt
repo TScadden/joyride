@@ -1,0 +1,228 @@
+package inc.`fun`.joyride.skydive
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Phase 1 local protocol (SCOPE §2.1), pure data layer.
+ *
+ * This file has no Android imports on purpose: the pruning, serialization,
+ * plan JSON and expectation checks below are plain Kotlin + org.json so they
+ * run under the JVM unit tests. The Android side lives in LocalCapture.kt,
+ * which reads live accessibility nodes into [RawNode] trees; everything after
+ * that point is decided here, identically on device and in tests.
+ */
+
+/** An accessibility node as read by the Android adapter, before pruning. */
+class RawNode(
+    val role: String,
+    val text: String,
+    val desc: String,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val visible: Boolean,
+    val clickable: Boolean,
+    val longClickable: Boolean,
+    val scrollable: Boolean,
+    val editable: Boolean,
+    val focused: Boolean,
+    val inputFocused: Boolean,
+    val focusable: Boolean,
+    val checkable: Boolean,
+    val checked: Boolean,
+    val selected: Boolean,
+    val enabled: Boolean,
+    val password: Boolean,
+    val children: List<RawNode> = emptyList(),
+)
+
+/** One node of the pruned Observation tree. Bounds are screen pixels. */
+data class TreeNodeData(
+    val id: Int,
+    val role: String,
+    val text: String,
+    val desc: String,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val clickable: Boolean,
+    val longClickable: Boolean,
+    val scrollable: Boolean,
+    val editable: Boolean,
+    val focused: Boolean,
+    val checkable: Boolean,
+    val checked: Boolean,
+    val selected: Boolean,
+    val enabled: Boolean,
+    val password: Boolean,
+) {
+    val width get() = right - left
+    val height get() = bottom - top
+    val centerX get() = (left + right) / 2
+    val centerY get() = (top + bottom) / 2
+
+    /** Stable content fingerprint used by tree-diff verification. */
+    fun signature() = listOf(role, text, desc, left, top, right, bottom,
+        editable, focused, checked, selected).joinToString("|")
+
+    fun toJson(): JSONObject {
+        val actions = JSONArray()
+        if (clickable) actions.put("click")
+        if (longClickable) actions.put("long_click")
+        if (scrollable) actions.put("scroll")
+        if (editable) actions.put("set_text")
+        val json = JSONObject()
+            .put("id", id)
+            .put("role", role)
+            .put("text", text)
+            .put("desc", desc)
+            .put("bounds", JSONArray().put(left).put(top).put(width).put(height))
+            .put("actions", actions)
+            .put("editable", editable)
+            .put("focused", focused)
+            .put("scrollable", scrollable)
+        if (checked) json.put("checked", true)
+        if (selected) json.put("selected", true)
+        if (password) json.put("password", true)
+        if (!enabled) json.put("enabled", false)
+        return json
+    }
+}
+
+/** The phone → brain message of SCOPE §2.1. */
+data class Observation(
+    val obsId: Long,
+    val windowGen: Long,
+    val app: String,
+    val width: Int,
+    val height: Int,
+    val nodes: List<TreeNodeData>,
+    val focusedNode: Int,
+    val truncated: Boolean,
+    val lastResult: String,
+) {
+    fun node(id: Int) = nodes.firstOrNull { it.id == id }
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("obs_id", obsId)
+        .put("window_gen", windowGen)
+        .put("app", app)
+        .put("tree", JSONArray().also { array -> nodes.forEach { array.put(it.toJson()) } })
+        .put("focused_node", focusedNode)
+        .put("tree_truncated", truncated)
+        .put("screenshot", JSONObject.NULL)
+        .put("last_result", JSONObject().put("status", lastResult))
+}
+
+/** Pruning + flattening policy for accessibility trees. */
+object LocalTree {
+    const val MAX_NODES = 200
+    const val MAX_DEPTH = 24
+
+    class Flattened(val nodes: List<TreeNodeData>, val focusedNode: Int, val truncated: Boolean)
+
+    private fun interesting(node: RawNode) =
+        node.clickable || node.longClickable || node.scrollable || node.editable ||
+            node.checkable || node.focusable || node.focused || node.inputFocused ||
+            node.text.isNotBlank() || node.desc.isNotBlank()
+
+    /**
+     * Flatten [root] into the Observation node list. The root is always kept
+     * (it anchors the window). Any other node is kept when it is interactive
+     * or labeled, or when it is a scrollable container of kept children.
+     * Invisible subtrees never appear. Ids are assigned in reading order.
+     */
+    fun flatten(root: RawNode): Flattened {
+        var truncated = false
+        // Pass 1 (post-order): decide which nodes survive pruning.
+        val wanted = HashSet<RawNode>()
+        fun mark(node: RawNode, depth: Int, isRoot: Boolean): Boolean {
+            if (!node.visible) return false
+            if (depth > MAX_DEPTH) {
+                truncated = true
+                return false
+            }
+            var anyChild = false
+            for (child in node.children) if (mark(child, depth + 1, false)) anyChild = true
+            val keep = isRoot || interesting(node) || (node.scrollable && anyChild)
+            if (keep) wanted.add(node)
+            return keep
+        }
+        mark(root, 0, true)
+        // Pass 2 (pre-order): assign ids in reading order and build the output.
+        val out = ArrayList<TreeNodeData>()
+        var focusedNode = -1
+        var inputFocusNode = -1
+        fun walk(node: RawNode, depth: Int) {
+            if (!node.visible || depth > MAX_DEPTH) return
+            if (node in wanted) {
+                if (out.size >= MAX_NODES) {
+                    truncated = true
+                    return
+                }
+                val id = out.size + 1
+                if (node.focused) focusedNode = id
+                if (node.inputFocused) inputFocusNode = id
+                out.add(TreeNodeData(
+                    id = id, role = node.role, text = node.text, desc = node.desc,
+                    left = node.left, top = node.top, right = node.right, bottom = node.bottom,
+                    clickable = node.clickable, longClickable = node.longClickable,
+                    scrollable = node.scrollable, editable = node.editable,
+                    focused = node.focused || node.inputFocused, checkable = node.checkable,
+                    checked = node.checked, selected = node.selected,
+                    enabled = node.enabled, password = node.password))
+            }
+            for (child in node.children) walk(child, depth + 1)
+        }
+        walk(root, 0)
+        return Flattened(out, if (inputFocusNode >= 0) inputFocusNode else focusedNode, truncated)
+    }
+}
+
+/** What the planner expects an action to change (SCOPE §2.1 `expect`). */
+data class Expect(val kind: Kind, val text: String = "") {
+    enum class Kind { NONE, WINDOW_CHANGE, FOCUS_CHANGE, TEXT_PRESENT, ANY_CHANGE }
+
+    fun toJson(): JSONObject? = when (kind) {
+        Kind.NONE -> null
+        Kind.WINDOW_CHANGE -> JSONObject().put("op", "expect").put("window_change", true)
+        Kind.FOCUS_CHANGE -> JSONObject().put("op", "expect").put("focus_change", true)
+        Kind.TEXT_PRESENT -> JSONObject().put("op", "expect").put("text_present", text)
+        Kind.ANY_CHANGE -> JSONObject().put("op", "expect").put("any_change", true)
+    }
+
+    companion object {
+        val NONE = Expect(Kind.NONE)
+        fun fromJson(json: JSONObject): Expect = when {
+            json.optBoolean("window_change") -> Expect(Kind.WINDOW_CHANGE)
+            json.optBoolean("focus_change") -> Expect(Kind.FOCUS_CHANGE)
+            json.optBoolean("any_change") -> Expect(Kind.ANY_CHANGE)
+            json.has("text_present") -> Expect(Kind.TEXT_PRESENT, json.optString("text_present"))
+            else -> NONE
+        }
+    }
+}
+
+/** Tree-diff verification: did the world change the way the plan expected? */
+object TreeDiff {
+    fun verify(expect: Expect, before: Observation, after: Observation): Boolean = when (expect.kind) {
+        Expect.Kind.NONE -> true
+        Expect.Kind.WINDOW_CHANGE ->
+            after.windowGen != before.windowGen || after.app != before.app
+        Expect.Kind.FOCUS_CHANGE ->
+            focusSignature(before) != focusSignature(after) || after.windowGen != before.windowGen
+        Expect.Kind.TEXT_PRESENT ->
+            after.nodes.any { it.text.contains(expect.text, ignoreCase = true) ||
+                it.desc.contains(expect.text, ignoreCase = true) }
+        Expect.Kind.ANY_CHANGE ->
+            after.windowGen != before.windowGen || signatures(after) != signatures(before)
+    }
+
+    fun focusSignature(obs: Observation): String =
+        obs.node(obs.focusedNode)?.signature() ?: "<none:${obs.focusedNode}>"
+
+    fun signatures(obs: Observation): Set<String> = obs.nodes.map { it.signature() }.toSet()
+}

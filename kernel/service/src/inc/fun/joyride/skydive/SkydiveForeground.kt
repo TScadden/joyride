@@ -6,6 +6,8 @@ import android.content.*
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.util.Log
 import android.view.WindowManager
@@ -35,6 +37,8 @@ class SkydiveForeground : android.app.Service() {
     private var controls: SkydiveOverlays? = null
     private var gesture: SkydiveGesture? = null
     private var peer: SkydivePeer? = null
+    private var local: LocalSession? = null
+    private var localProjection: MediaProjection? = null
     private var target: SkydiveWindows.Target? = null
     private var serial = 0L
     private var w = 0
@@ -55,8 +59,11 @@ class SkydiveForeground : android.app.Service() {
         if (active != null) return START_NOT_STICKY
         val projection = intent?.getParcelableExtra("projection", Intent::class.java)
         val task = intent?.getStringExtra("task")
+        val localTask = intent?.getStringExtra("local_task")
         val access = SkydiveWindows.instance
-        if (access == null || task == null || projection == null) { stopSelf(); return START_NOT_STICKY }
+        if (access == null || projection == null || (task == null && localTask == null)) {
+            stopSelf(); return START_NOT_STICKY
+        }
         ax = access
         ax.dismissEndAlert()
         val manager = getSystemService(NotificationManager::class.java)!!
@@ -65,7 +72,8 @@ class SkydiveForeground : android.app.Service() {
         val note = Notification.Builder(this, "session").setSmallIcon(R.drawable.notification_cursor)
             .setContentTitle(getString(R.string.session_active)).setContentText("Tap to stop sharing and control")
             .setContentIntent(stop).setOngoing(true).build()
-        val audio = if (task.isEmpty()) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+        val audio = if (localTask == null && task.isNullOrEmpty())
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
         startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or audio)
         current.value = this
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
@@ -76,10 +84,12 @@ class SkydiveForeground : android.app.Service() {
             MainActivity.update(getString(R.string.connecting))
             StartWidget.refresh(this)
             check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
-            peer = SkydivePeer(this, task, projection, captureSize()).also { it.start() }
-            main.postDelayed(deadline, handshake.toLong())
-            main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
-                transport.getLong("skydiveCallMs"))
+            if (localTask != null) startLocal(localTask, projection) else {
+                peer = SkydivePeer(this, task!!, projection, captureSize()).also { it.start() }
+                main.postDelayed(deadline, handshake.toLong())
+                main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
+                    transport.getLong("skydiveCallMs"))
+            }
         } catch (_: Exception) { end("Could not start screen sharing. Check app control and try again.") }
         return START_NOT_STICKY
     }
@@ -91,6 +101,35 @@ class SkydiveForeground : android.app.Service() {
         MainActivity.update(getString(if (voice) R.string.listening else R.string.working))
         observe()
         Log.i("Joyride", "Connected in ${SystemClock.elapsedRealtime()-start} ms")
+    }
+
+    /**
+     * Local mode (Phase 1): no peer, no signaling, no ChatGPT sign-in, and
+     * none of the cloud session timers. The projection grant is still
+     * consumed so the media-projection foreground type stays legitimate,
+     * and the user revoking it still ends the session; no frame is ever
+     * captured from it. The local loop drives the same dispatch() path the
+     * peer used, with picture coordinates equal to screen pixels.
+     */
+    private fun startLocal(task: String, projection: Intent) {
+        runCatching {
+            val manager = getSystemService(MediaProjectionManager::class.java)!!
+            localProjection = manager.getMediaProjection(Activity.RESULT_OK, projection).apply {
+                registerCallback(object : MediaProjection.Callback() {
+                    override fun onStop() { main.post { end("Screen sharing stopped") } }
+                }, main)
+            }
+        }.onFailure { Log.w("Joyride", "Local projection grant unused", it) }
+        armLocalDisplay()
+        local = LocalSession(this, ax, task).also { it.start() }
+    }
+
+    /** In local mode the picture is the display itself; keep dispatch armed. */
+    internal fun armLocalDisplay() {
+        if (w == 0) {
+            w = screen.width()
+            h = screen.height()
+        }
     }
 
     private fun captureSize() = SkydiveVideo.captureSize(screen.width(), screen.height())
@@ -113,6 +152,7 @@ class SkydiveForeground : android.app.Service() {
             w = 0
             h = 0
             peer?.resize(captureSize())
+            if (local != null) armLocalDisplay()
         }
         controls?.targetChanged(next != null)
         target = next
@@ -184,6 +224,10 @@ class SkydiveForeground : android.app.Service() {
         main.removeCallbacksAndMessages(null)
         gesture?.cancel()
         unregisterReceiver(locked)
+        local?.stop()
+        local = null
+        localProjection?.stop()
+        localProjection = null
         peer?.close()
         val pillShown = try {
             timedOut && reason != null && controls?.showEndPill(reason) == true
