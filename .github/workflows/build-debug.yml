@@ -6,6 +6,7 @@ on:
     branches:
       - local-mod/phase1
       - local-mod/phase2
+      - local-mod/frontdoor
 
 jobs:
   build:

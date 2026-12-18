@@ -9,7 +9,7 @@ android {
         applicationId = "inc.fun.joyride"
         minSdk = 33
         targetSdk = 37
-        versionCode = 23
+        versionCode = 24
         versionName = "0.1.22"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -32,6 +32,18 @@ android {
             keyPassword = storePassword
         }
     }
+    // Fixed project debug key (signing/debug.keystore, committed on purpose:
+    // it is the standard androiddebugkey credential). CI runners each mint
+    // their own ephemeral ~/.android/debug.keystore, which made every CI
+    // build uninstallable over the previous one; pinning one keystore here
+    // keeps the debug signature stable across CI and local builds so
+    // updates install in place.
+    signingConfigs.create("debugFixed") {
+        storeFile = rootProject.file("signing/debug.keystore")
+        storePassword = "android"
+        keyAlias = "androiddebugkey"
+        keyPassword = "android"
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -39,7 +51,10 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (releaseStore != null) signingConfig = signingConfigs.getByName("prototype")
         }
-        debug { applicationIdSuffix = ".debug" }
+        debug {
+            applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debugFixed")
+        }
     }
 }
 
