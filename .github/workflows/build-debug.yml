@@ -11,6 +11,7 @@ on:
       - local-mod/voice
       - local-mod/vision
       - local-mod/assistant
+      - local-mod/fix2
 
 jobs:
   build:
