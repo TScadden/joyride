@@ -9,7 +9,7 @@ android {
         applicationId = "inc.fun.joyride"
         minSdk = 33
         targetSdk = 37
-        versionCode = 25
+        versionCode = 26
         versionName = "0.1.22"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -69,6 +69,12 @@ dependencies {
     // is deliberately excluded — the brain is phone-only and the planner
     // boundary stays in-process method calls, never sockets.
     implementation("io.github.whyisitworking:llamabro:2.4.0-alpha")
+    // Phase 4 voice: sherpa-onnx ships no Maven artifact; the official
+    // release AAR is fetched in CI, pinned by SHA-256 (see the build
+    // workflow), and placed in libs/. It is never committed.
+    implementation(files("libs/sherpa-onnx-2.0.4.aar"))
+    // Voice model archives arrive as .tar.bz2; commons-compress reads them.
+    implementation("org.apache.commons:commons-compress:1.27.1")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     testImplementation("junit:junit:4.13.2")

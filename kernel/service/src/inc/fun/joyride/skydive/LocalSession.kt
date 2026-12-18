@@ -48,6 +48,8 @@ internal class LocalSession(
     private val planTimes = ArrayList<Long>()
     private val stepTimes = ArrayList<Long>()
     private var typeFailure: String? = null
+    private var commandTried = false
+    private var handledBy = "planner"
 
     fun start() {
         scope.launch { run() }
@@ -127,6 +129,41 @@ internal class LocalSession(
                 delay(SETTLE_MS)
                 continue
             }
+            // Deterministic command layer first (Opensky-inspired,
+            // Dec 18, 2026): a plain request the layer fully resolves
+            // never wakes the planner. Only the first step is eligible —
+            // the layer speaks in whole requests, not follow-ups. A
+            // claimed command whose execution fails falls through to the
+            // planner with a fresh observation, like any failed step.
+            if (!commandTried) {
+                commandTried = true
+                val resolution = LocalCommands.resolve(task, obs, planId = 1)
+                if (resolution is LocalCommands.Resolution.Handled) {
+                    plans++
+                    handledBy = "command"
+                    logi("local path=command label='${resolution.label}' " +
+                        "actions=${resolution.plan.actions.size}")
+                    val outcome = execute(resolution.plan, obs)
+                    lastResult = outcome
+                    logi("local command result=$outcome " +
+                        "step_total=${SystemClock.elapsedRealtime() - stepStart}ms")
+                    if (outcome == "ok") {
+                        logSummary(sessionStart)
+                        finish(resolution.plan.say.ifBlank { "Done" }, failed = false)
+                        return
+                    }
+                    if (outcome == "type_failed") {
+                        logSummary(sessionStart)
+                        finish("Typing failed: ${typeFailure ?: "unknown reason"}", failed = true)
+                        return
+                    }
+                    if (!alive) return
+                    logi("local path=planner (command fell through: $outcome)")
+                    handledBy = "planner"
+                    continue
+                }
+                logi("local path=planner")
+            }
             val serializeMs = SystemClock.elapsedRealtime() - stepStart
             val planStart = SystemClock.elapsedRealtime()
             stage("Thinking", planner.javaClass.simpleName)
@@ -191,7 +228,7 @@ internal class LocalSession(
     private fun logSummary(sessionStart: Long) {
         fun median(values: List<Long>): Long =
             if (values.isEmpty()) -1 else values.sorted()[values.size / 2]
-        logi("local summary planner=${planner.javaClass.simpleName} " +
+        logi("local summary planner=${planner.javaClass.simpleName} handled_by=$handledBy " +
             "total_ms=${SystemClock.elapsedRealtime() - sessionStart} plans=$plans " +
             "actions=$totalActions plan_median_ms=${median(planTimes)} " +
             "step_median_ms=${median(stepTimes)}")

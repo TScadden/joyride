@@ -60,11 +60,16 @@ class SkydiveForeground : android.app.Service() {
         val projection = intent?.getParcelableExtra("projection", Intent::class.java)
         val task = intent?.getStringExtra("task")
         val localTask = intent?.getStringExtra("local_task")
+        // Phase 4: a voice task arrives from RustyVoiceService with no
+        // projection grant — the local loop never captures frames, so it
+        // runs under the microphone foreground type alone.
+        val voiceTask = intent?.getStringExtra("voice_task")
         val localPlanner = intent?.getStringExtra("planner") ?: "stub"
         val localModel = intent?.getStringExtra("model")
         val localBenchmark = intent?.getIntExtra("benchmark", 0) ?: 0
         val access = SkydiveWindows.instance
-        if (access == null || projection == null || (task == null && localTask == null)) {
+        if (access == null ||
+            (voiceTask == null && (projection == null || (task == null && localTask == null)))) {
             stopSelf(); return START_NOT_STICKY
         }
         ax = access
@@ -77,7 +82,11 @@ class SkydiveForeground : android.app.Service() {
             .setContentIntent(stop).setOngoing(true).build()
         val audio = if (localTask == null && task.isNullOrEmpty())
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-        startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or audio)
+        if (voiceTask != null && projection == null) {
+            startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or audio)
+        }
         current.value = this
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
         try {
@@ -86,9 +95,15 @@ class SkydiveForeground : android.app.Service() {
             gesture = SkydiveGesture(ax, screen, controls!!, timing.getJSONObject("input").getLong("skydiveHoldMs"))
             MainActivity.update(getString(R.string.connecting))
             StartWidget.refresh(this)
-            check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
-            if (localTask != null) startLocal(localTask, projection, localPlanner, localModel, localBenchmark) else {
-                peer = SkydivePeer(this, task!!, projection, captureSize()).also { it.start() }
+            // A voice task addresses the screen the user is looking at;
+            // sending them Home first would break commands like
+            // "scroll down". Typed local tasks keep the Home start.
+            if (voiceTask == null) {
+                check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+            }
+            val localText = localTask ?: voiceTask
+            if (localText != null) startLocal(localText, projection, localPlanner, localModel, localBenchmark) else {
+                peer = SkydivePeer(this, task!!, projection!!, captureSize()).also { it.start() }
                 main.postDelayed(deadline, handshake.toLong())
                 main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
                     transport.getLong("skydiveCallMs"))
@@ -122,12 +137,12 @@ class SkydiveForeground : android.app.Service() {
      */
     private fun startLocal(
         task: String,
-        projection: Intent,
+        projection: Intent?,
         plannerKind: String,
         modelId: String?,
         benchmarkId: Int,
     ) {
-        runCatching {
+        if (projection != null) runCatching {
             val manager = getSystemService(MediaProjectionManager::class.java)!!
             localProjection = manager.getMediaProjection(Activity.RESULT_OK, projection)!!.apply {
                 registerCallback(object : MediaProjection.Callback() {

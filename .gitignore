@@ -8,6 +8,8 @@ local.properties
 # Exception: the project's fixed DEBUG keystore is committed on purpose so
 # CI and local debug builds share one stable signature.
 !signing/debug.keystore
+# The sherpa-onnx AAR is fetched in CI (pinned by SHA-256), never committed.
+app/libs/
 *.apk
 *.aab
 *.pem

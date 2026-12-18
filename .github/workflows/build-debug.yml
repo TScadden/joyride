@@ -43,6 +43,16 @@ jobs:
           test -n "$PLATFORM_PKG"
           "$SDKMANAGER" "$PLATFORM_PKG" "build-tools;37.0.0" "platform-tools"
 
+      # sherpa-onnx publishes no Maven artifact. Fetch the official
+      # release AAR, pinned by exact SHA-256, into app/libs/ where
+      # build.gradle.kts picks it up as a file dependency.
+      - name: Fetch sherpa-onnx AAR (pinned)
+        run: |
+          mkdir -p app/libs
+          curl -sL -o app/libs/sherpa-onnx-2.0.4.aar \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
+          echo "1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc  app/libs/sherpa-onnx-2.0.4.aar" | sha256sum -c -
+
       - name: Run debug unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 

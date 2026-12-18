@@ -63,6 +63,8 @@ class LocalActivity : Activity() {
     private lateinit var modelStatus: TextView
     private lateinit var downloadButton: Button
     private lateinit var downloadProgress: ProgressBar
+    private lateinit var voiceStatus: TextView
+    private lateinit var wakeButton: Button
     private lateinit var statusStage: TextView
     private lateinit var statusDetail: TextView
     private lateinit var statusSteps: TextView
@@ -179,6 +181,23 @@ class LocalActivity : Activity() {
         }
         root.spaced(downloadProgress, topDp = 6)
 
+        // --- Voice (Phase 4): models, wake word toggle, talk now. ---
+        root.spaced(sectionHeader("Voice"), topDp = 20)
+        voiceStatus = TextView(this).apply { textSize = 13f }
+        root.spaced(voiceStatus, topDp = 4)
+        root.spaced(Button(this).apply {
+            text = "Download voice models"
+            setOnClickListener { downloadVoice() }
+        }, topDp = 6)
+        wakeButton = Button(this).apply {
+            setOnClickListener { toggleWake() }
+        }
+        root.spaced(wakeButton, topDp = 6, height = dp(48))
+        root.spaced(Button(this).apply {
+            text = "Talk now"
+            setOnClickListener { talkNow() }
+        }, topDp = 6, height = dp(48))
+
         // --- Benchmarks behind one expander (fix1). ---
         val benchmarkBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -218,6 +237,7 @@ class LocalActivity : Activity() {
         }
         setContentView(scroll)
         refreshModelUi()
+        refreshVoiceUi()
         renderStatus()
     }
 
@@ -225,6 +245,7 @@ class LocalActivity : Activity() {
         super.onResume()
         LocalStatus.addListener(statusListener)
         renderStatus()
+        refreshVoiceUi()
     }
 
     override fun onPause() {
@@ -298,6 +319,124 @@ class LocalActivity : Activity() {
         }
     }
 
+    // --- Voice (Phase 4) ---------------------------------------------------
+
+    private fun refreshVoiceUi() {
+        if (!::voiceStatus.isInitialized) return
+        val missing = VoiceStore.missing(this)
+        voiceStatus.text = if (missing.isEmpty()) {
+            "Voice models installed: speech recognition, wake word, and " +
+                "Kokoro voice. Everything is heard and spoken on this phone."
+        } else {
+            "Voice models not downloaded yet: " +
+                missing.joinToString { it.displayName } +
+                ". One download, each file checked against its pinned SHA-256."
+        }
+        wakeButton.text = if (RustyVoiceService.running) {
+            "Wake word “Rusty”: ON — tap to stop listening"
+        } else {
+            "Wake word “Rusty”: OFF — tap to start listening"
+        }
+    }
+
+    private fun downloadVoice() {
+        if (downloading) return
+        val missing = VoiceStore.missing(this)
+        if (missing.isEmpty()) {
+            Toast.makeText(this, "Voice models are already installed.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        downloading = true
+        downloadProgress.visibility = View.VISIBLE
+        downloadProgress.progress = 0
+        scope.launch {
+            try {
+                for (spec in missing) {
+                    VoiceStore.download(this@LocalActivity, spec) { done, total ->
+                        runOnUiThread {
+                            downloadProgress.progress =
+                                if (total > 0) (done * 1000 / total).toInt() else 0
+                            voiceStatus.text = "Downloading ${spec.displayName}: " +
+                                "${done / 1_000_000} MB of ${total / 1_000_000} MB"
+                        }
+                    }
+                }
+                Toast.makeText(this@LocalActivity, "Voice models downloaded and verified.",
+                    Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(this@LocalActivity, "Voice download failed: ${e.message}",
+                    Toast.LENGTH_LONG).show()
+            } finally {
+                downloading = false
+                downloadProgress.visibility = View.GONE
+                refreshVoiceUi()
+            }
+        }
+    }
+
+    private fun micGranted(): Boolean =
+        checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun toggleWake() {
+        if (RustyVoiceService.running) {
+            startService(Intent(this, RustyVoiceService::class.java)
+                .setAction(RustyVoiceService.ACTION_STOP))
+            wakeButton.text = "Wake word “Rusty”: OFF — tap to start listening"
+            return
+        }
+        if (!VoiceStore.isInstalled(this, VoiceCatalog.ASR)) {
+            Toast.makeText(this, "Download the voice models first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!micGranted()) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), MIC)
+            return
+        }
+        startWake()
+    }
+
+    private fun startWake() {
+        startForegroundService(Intent(this, RustyVoiceService::class.java)
+            .setAction(RustyVoiceService.ACTION_START))
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this,
+                "Optional: allow “Display over other apps” so the floating " +
+                    "Talk button can appear while Rusty listens.",
+                Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                android.net.Uri.parse("package:$packageName")))
+        }
+        wakeButton.text = "Wake word “Rusty”: ON — tap to stop listening"
+    }
+
+    private fun talkNow() {
+        if (!VoiceStore.isInstalled(this, VoiceCatalog.ASR)) {
+            Toast.makeText(this, "Download the voice models first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!micGranted()) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), MIC_ONESHOT)
+            return
+        }
+        startForegroundService(Intent(this, RustyVoiceService::class.java)
+            .setAction(RustyVoiceService.ACTION_ONESHOT))
+        Toast.makeText(this, "Listening — say your task.", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onRequestPermissionsResult(
+        code: Int, permissions: Array<out String>, grants: IntArray,
+    ) {
+        super.onRequestPermissionsResult(code, permissions, grants)
+        val granted = grants.isNotEmpty() &&
+            grants[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!granted) return
+        when (code) {
+            MIC -> startWake()
+            MIC_ONESHOT -> talkNow()
+        }
+    }
+
     private fun start() {
         if (SkydiveForeground.active != null) {
             Toast.makeText(this, "A session is already running.", Toast.LENGTH_SHORT).show()
@@ -348,5 +487,7 @@ class LocalActivity : Activity() {
 
     companion object {
         private const val SCREEN = 3
+        private const val MIC = 4
+        private const val MIC_ONESHOT = 5
     }
 }
