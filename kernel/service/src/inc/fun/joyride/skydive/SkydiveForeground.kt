@@ -88,7 +88,8 @@ class SkydiveForeground : android.app.Service() {
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
         try {
             screen = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
-            controls = SkydiveOverlays(ax, timing.getJSONObject("overlay").getLong("announcementMs"))
+            controls = SkydiveOverlays(ax, timing.getJSONObject("overlay").getLong("announcementMs"),
+                onStopRequested = { end() })
             gesture = SkydiveGesture(ax, screen, controls!!, timing.getJSONObject("input").getLong("skydiveHoldMs"))
             StartWidget.refresh(this)
             // Voice and assistant tasks address the screen the user is
@@ -139,8 +140,10 @@ class SkydiveForeground : android.app.Service() {
         }.onFailure { Log.w("Joyride", "Local projection grant unused", it) }
         armLocalDisplay()
         if (benchmarkId > 0) Log.i("Joyride", "local benchmark task #$benchmarkId")
-        local = LocalSession(this, ax, task, buildPlanner(plannerKind, modelId),
-            buildVision(), seed = AssistSeed.take()).also { it.start() }
+        val (planner, label) = buildPlanner(plannerKind, modelId)
+        local = LocalSession(this, ax, task, planner,
+            buildVision(), seed = AssistSeed.take(), plannerLabel = label)
+            .also { it.start() }
     }
 
     /**
@@ -162,21 +165,26 @@ class SkydiveForeground : android.app.Service() {
     }
 
     /**
-     * Phase 2 planner selector: the stub stays the default; the on-device
-     * model planner is chosen explicitly from the Local task screen, and
-     * only when its model file is actually installed — a missing model
-     * falls back to the stub with a log line, never to a broken session.
+     * Planner construction goes through [PlannerResolution] (fix2):
+     * the session runs EXACTLY the planner that was chosen. A chosen
+     * model that is not installed yields an [UnavailablePlanner] whose
+     * first plan fails the session loudly with the reason — the old
+     * silent fallback to the stub is gone.
      */
-    private fun buildPlanner(plannerKind: String, modelId: String?): LocalPlanner {
-        if (plannerKind != "llama") return StubPlanner()
-        val spec = ModelCatalog.byId(modelId) ?: ModelCatalog.DEFAULT
-        val file = inc.`fun`.joyride.ModelStore.file(this, spec)
-        if (!inc.`fun`.joyride.ModelStore.isInstalled(this, spec)) {
-            Log.w("Joyride", "local planner: model ${spec.id} not installed; using stub")
-            return StubPlanner()
+    private fun buildPlanner(plannerKind: String, modelId: String?): Pair<LocalPlanner, String> {
+        val resolution = PlannerResolution.resolve(plannerKind, modelId) { spec ->
+            inc.`fun`.joyride.ModelStore.isInstalled(this, spec)
         }
-        Log.i("Joyride", "local planner: llama model=${spec.id}")
-        return LlamaPlanner(this, spec, file)
+        Log.i("Joyride", "local planner: ${resolution.describe()}")
+        val planner = when (resolution) {
+            is PlannerResolution.Stub -> StubPlanner()
+            is PlannerResolution.Llama -> LlamaPlanner(this, resolution.spec,
+                inc.`fun`.joyride.ModelStore.file(this, resolution.spec))
+            is PlannerResolution.MissingModel -> UnavailablePlanner(
+                "The ${resolution.spec.displayName} model is not downloaded yet. " +
+                    "Open Rusty and download it, or pick the stub planner.")
+        }
+        return planner to resolution.describe()
     }
 
     /** In local mode the picture is the display itself; keep dispatch armed. */

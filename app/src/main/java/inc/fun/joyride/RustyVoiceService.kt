@@ -255,12 +255,20 @@ class RustyVoiceService : Service() {
             tts?.speak("Turn on Rusty Controls in Accessibility first.")
             return
         }
-        val spec = ModelCatalog.ALL.firstOrNull { ModelStore.isInstalled(this, it) }
+        // fix2: the shared planner choice (PlannerPrefs), the same one
+        // the picker shows — never a private "first installed" guess.
+        val choice = PlannerPrefs.load(this)
+        val resolution = inc.`fun`.joyride.skydive.PlannerResolution.resolve(
+            choice.kind, choice.modelId) { ModelStore.isInstalled(this, it) }
+        if (resolution is inc.`fun`.joyride.skydive.PlannerResolution.MissingModel) {
+            tts?.speak("The ${resolution.spec.displayName} model is not downloaded yet.")
+            return
+        }
         updateNotification("Running: $command")
         startForegroundService(Intent(this, SkydiveForeground::class.java)
             .putExtra("voice_task", command)
-            .putExtra("planner", if (spec == null) "stub" else "llama")
-            .putExtra("model", spec?.id))
+            .putExtra("planner", choice.kind)
+            .putExtra("model", choice.modelId))
         // The session reports through LocalStatus; wait for it to start,
         // then for it to finish, and speak the outcome it published.
         val startDeadline = SystemClock.elapsedRealtime() + 8_000

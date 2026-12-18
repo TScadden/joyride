@@ -110,15 +110,40 @@ data class Observation(
 ) {
     fun node(id: Int) = nodes.firstOrNull { it.id == id }
 
-    fun toJson(): JSONObject = JSONObject()
-        .put("obs_id", obsId)
-        .put("window_gen", windowGen)
-        .put("app", app)
-        .put("tree", JSONArray().also { array -> nodes.forEach { array.put(it.toJson()) } })
-        .put("focused_node", focusedNode)
-        .put("tree_truncated", truncated)
-        .put("screenshot", JSONObject.NULL)
-        .put("last_result", JSONObject().put("status", lastResult))
+    fun toJson(): JSONObject = toJson(nodes.size)
+
+    /**
+     * Serialize at most [nodeLimit] nodes for the planner prompt
+     * (fix2): when the tree is bigger than the budget, interactive
+     * nodes win — focused first, then editable, tappable, scrollable,
+     * checkable — and the rest follow in reading order. Node ids are
+     * the full tree's ids, so a plan against this subset still
+     * validates and executes against the complete observation.
+     */
+    fun toJson(nodeLimit: Int): JSONObject {
+        val selected = if (nodes.size <= nodeLimit) nodes else {
+            val rank = { n: TreeNodeData ->
+                when {
+                    n.id == focusedNode -> 0
+                    n.editable -> 1
+                    n.clickable || n.longClickable -> 2
+                    n.scrollable -> 3
+                    n.checkable -> 4
+                    else -> 5
+                }
+            }
+            nodes.sortedBy(rank).take(nodeLimit).sortedBy { it.id }
+        }
+        return JSONObject()
+            .put("obs_id", obsId)
+            .put("window_gen", windowGen)
+            .put("app", app)
+            .put("tree", JSONArray().also { array -> selected.forEach { array.put(it.toJson()) } })
+            .put("focused_node", focusedNode)
+            .put("tree_truncated", truncated || selected.size < nodes.size)
+            .put("screenshot", JSONObject.NULL)
+            .put("last_result", JSONObject().put("status", lastResult))
+    }
 }
 
 /** Pruning + flattening policy for accessibility trees. */

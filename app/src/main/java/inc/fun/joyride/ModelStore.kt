@@ -3,10 +3,6 @@ package inc.`fun`.joyride
 import android.content.Context
 import inc.`fun`.joyride.skydive.ModelSpec
 import java.io.File
-import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -16,6 +12,10 @@ import kotlinx.coroutines.withContext
  * storage only after its size AND SHA-256 match the [ModelSpec] pin in
  * ModelCatalog; anything else is deleted and reported. Nothing about the
  * model or its use leaves the phone.
+ *
+ * fix2: transfers run on [DownloadEngine] — resumable with a stall
+ * watchdog, and progress is reported per stage (downloading, then
+ * verifying) so the screen never sits on a frozen bar.
  */
 object ModelStore {
     fun file(context: Context, spec: ModelSpec): File =
@@ -29,58 +29,35 @@ object ModelStore {
 
     /**
      * Download [spec] to its model file, verifying the pin as it lands.
-     * [onProgress] receives (bytesDownloaded, totalBytes) on the IO thread.
-     * Throws on network failure or pin mismatch; the partial file is
-     * removed either way it fails.
+     * [onProgress] receives (stage, bytesDone, bytesTotal). Throws on
+     * network failure or pin mismatch; a transfer failure leaves the
+     * partial file in place so a retry resumes, while a pin mismatch
+     * deletes it (resuming corrupt bytes would never verify).
      */
     suspend fun download(
         context: Context,
         spec: ModelSpec,
-        onProgress: (downloaded: Long, total: Long) -> Unit,
-    ): File = withContext(Dispatchers.IO) {
+        onProgress: (stage: DownloadEngine.Stage, downloaded: Long, total: Long) -> Unit,
+    ): File {
         val target = file(context, spec)
         val part = File(target.parentFile, spec.fileName + ".part")
-        val digest = MessageDigest.getInstance("SHA-256")
-        var downloaded = 0L
-        var lastReport = 0L
-        try {
-            val connection = URL(spec.url).openConnection() as HttpURLConnection
-            connection.connectTimeout = 30_000
-            connection.readTimeout = 60_000
-            connection.instanceFollowRedirects = true
-            connection.connect()
-            check(connection.responseCode in 200..299) {
-                "Download failed: HTTP ${connection.responseCode}"
-            }
-            connection.inputStream.use { input ->
-                FileOutputStream(part).use { output ->
-                    val buffer = ByteArray(1 shl 16)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        digest.update(buffer, 0, read)
-                        downloaded += read
-                        if (downloaded - lastReport >= 4_194_304L) {
-                            lastReport = downloaded
-                            onProgress(downloaded, spec.sizeBytes)
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            part.delete()
-            throw e
+        DownloadEngine.fetch(spec.url, part, spec.sizeBytes) { done, total ->
+            onProgress(DownloadEngine.Stage.DOWNLOADING, done, total)
         }
-        val sha = digest.digest().joinToString("") { "%02x".format(it) }
-        if (downloaded != spec.sizeBytes || sha != spec.sha256) {
+        val sha = withContext(Dispatchers.IO) {
+            DownloadEngine.sha256(part) { done, total ->
+                onProgress(DownloadEngine.Stage.VERIFYING, done, total)
+            }
+        }
+        if (part.length() != spec.sizeBytes || sha != spec.sha256) {
+            val got = part.length()
             part.delete()
             throw IllegalStateException(
-                "Model pin mismatch for ${spec.fileName}: got $downloaded bytes " +
+                "Model pin mismatch for ${spec.fileName}: got $got bytes " +
                     "(want ${spec.sizeBytes}), sha256 $sha")
         }
         check(part.renameTo(target)) { "Could not move the downloaded model into place" }
-        onProgress(downloaded, spec.sizeBytes)
-        target
+        onProgress(DownloadEngine.Stage.DONE, spec.sizeBytes, spec.sizeBytes)
+        return target
     }
 }

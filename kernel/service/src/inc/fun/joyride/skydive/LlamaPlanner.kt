@@ -90,7 +90,7 @@ class LlamaPlanner(
     }
 
     private fun fail(planId: Long, obs: Observation, why: String): ActionPlan =
-        ActionPlan(planId, obs.obsId, emptyList(), say = why, done = true)
+        ActionPlan(planId, obs.obsId, emptyList(), say = why, done = true, failed = true)
 
     private fun describe(plan: ActionPlan): String {
         val ops = plan.actions.joinToString(", ") { action ->
@@ -113,7 +113,12 @@ class LlamaPlanner(
         if (history.isEmpty()) sb.append("(nothing yet)\n")
         else history.takeLast(MAX_HISTORY).forEach { sb.append(it).append('\n') }
         sb.append("Current screen observation (JSON):\n")
-        sb.append(obs.toJson().toString()).append('\n')
+        // fix2 (Defect 2b): generation is stateless per step, so the
+        // observation is re-prefilled in full every step and dominates
+        // the prompt. The planner sees a prioritized subset (focused,
+        // editable and tappable nodes first); the session still plans
+        // and verifies against the full tree.
+        sb.append(obs.toJson(PLANNER_NODE_LIMIT).toString()).append('\n')
         sb.append("Reply with the next plan as one JSON object.")
         return sb.toString()
     }
@@ -149,12 +154,19 @@ class LlamaPlanner(
         }
         val text = StringBuilder()
         var timings: Timings? = null
+        var finishReason = "eos"
         val start = SystemClock.elapsedRealtime()
+        // fix2: publish live progress (elapsed + tokens so far) so the
+        // Thinking state visibly moves, and record HOW generation ended
+        // — a runaway generation that never closes its JSON shows up
+        // here as finish=max_tokens at the cap, step after step.
+        PlannerProgress.begin()
         try {
             model.chat(request).collect { event ->
                 when (event) {
                     is ChatEvent.ContentDelta -> {
                         text.append(event.delta)
+                        PlannerProgress.onToken()
                         if (PlanValidator.hasCompleteObject(text)) throw Complete()
                     }
                     is ChatEvent.Done -> timings = event.timings
@@ -163,11 +175,20 @@ class LlamaPlanner(
             }
         } catch (complete: Complete) {
             // Stopped at the closing brace of the plan object, as designed.
+            finishReason = "grammar_close"
+        } catch (e: Exception) {
+            PlannerProgress.end("error")
+            throw e
         }
         val t = timings
+        if (finishReason == "eos" && t != null && t.predictedTokens >= MAX_OUTPUT_TOKENS) {
+            finishReason = "max_tokens"
+        }
+        PlannerProgress.end(finishReason)
         Log.i(TAG, "llama gen ms=${SystemClock.elapsedRealtime() - start} " +
             "prompt_tokens=${t?.promptTokens} cached=${t?.cachedTokens} " +
-            "predicted=${t?.predictedTokens} pred_tps=${t?.predictedPerSecond}")
+            "predicted=${t?.predictedTokens} pred_tps=${t?.predictedPerSecond} " +
+            "finish=$finishReason tokens=${PlannerProgress.lastTokens}")
         text.toString()
     }
 
@@ -178,8 +199,12 @@ class LlamaPlanner(
         private const val TAG = "Joyride"
         private const val CONTEXT_TOKENS = 4096
         private const val THREADS = 4
-        private const val MAX_OUTPUT_TOKENS = 512
+        // fix2: plans are at most 6 short actions; 384 tokens is ample
+        // headroom and caps the worst-case step. The closing-brace stop
+        // still ends most generations far earlier.
+        private const val MAX_OUTPUT_TOKENS = 384
         private const val MAX_HISTORY = 6
+        private const val PLANNER_NODE_LIMIT = 120
 
         // Authored to the §2.1 protocol as implemented by LocalTree /
         // ActionPlan (SCOPE.md ships no verbatim prompt; see class doc).

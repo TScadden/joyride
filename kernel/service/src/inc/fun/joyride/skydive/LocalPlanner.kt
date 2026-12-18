@@ -65,6 +65,13 @@ data class ActionPlan(
     val say: String = "",
     val done: Boolean = false,
     val needVision: Boolean = false,
+    /**
+     * fix2: the planner is reporting a FAILURE, not a completion. Before
+     * this flag existed, give-up plans (done=true, say=reason) were
+     * indistinguishable from success and the session reported them as
+     * "Done". The loop ends any failed plan loudly as a failure.
+     */
+    val failed: Boolean = false,
 ) {
     fun toJson(): JSONObject {
         val array = JSONArray()
@@ -79,6 +86,7 @@ data class ActionPlan(
             .put("say", say)
             .put("done", done)
             .put("need_vision", needVision)
+            .put("failed", failed)
     }
 
     companion object {
@@ -101,6 +109,7 @@ data class ActionPlan(
                 say = json.optString("say"),
                 done = json.optBoolean("done"),
                 needVision = json.optBoolean("need_vision"),
+                failed = json.optBoolean("failed"),
             )
         }
     }
@@ -128,6 +137,7 @@ class StubPlanner : LocalPlanner {
     private var drawerOpened = false
     private var digitsEntered = false
     private var started = false
+    private var lastObsApp: String? = null
 
     private fun reset(task: String) {
         taskKey = task
@@ -138,24 +148,39 @@ class StubPlanner : LocalPlanner {
         drawerOpened = false
         digitsEntered = false
         started = false
+        lastObsApp = null
     }
 
     override fun plan(task: String, obs: Observation): ActionPlan {
         if (task != taskKey) reset(task)
         val planId = ++planCounter
-        fun finish(actions: List<PlanAction>, say: String, done: Boolean) =
-            ActionPlan(planId, obs.obsId, actions, say, done)
-        if (planCounter > MAX_PLANS) return finish(emptyList(), "Stub planner gave up.", true)
+        fun finish(actions: List<PlanAction>, say: String, done: Boolean, failed: Boolean = false) =
+            ActionPlan(planId, obs.obsId, actions, say, done, failed = failed)
+        fun fail(why: String) = finish(emptyList(), why, done = true, failed = true)
+        if (planCounter > MAX_PLANS) return fail("Stub planner gave up.")
 
-        val label = appLabel(task) ?: return finish(emptyList(), "Stub planner needs an 'open <app>' task.", true)
+        val label = appLabel(task)
+            ?: return fail("Stub planner needs an 'open <app>' task.")
         val inTargetApp = obs.app in targetPackages(label)
         val onLauncher = obs.app in LAUNCHERS
+        val settledApp = lastObsApp
+        lastObsApp = obs.app
 
         if (!inTargetApp) {
-            if (launched && onLauncher) {
-                // The launch tap did not take us anywhere; count it and retry.
+            if (launched && obs.app == settledApp) {
+                // fix2 (Root Cause B): a launch was claimed and the world
+                // has now SETTLED somewhere that is not the target — the
+                // old code emitted empty "waiting" plans here forever
+                // (a session idled through 9 plans in Messages until the
+                // watchdog stopped it). Count the failed landing, retry
+                // the fast path, and give up LOUDLY after the cap.
                 launched = false
-                if (++launchAttempts > 2) return finish(emptyList(), "Stub: $label would not open.", true)
+                if (++launchAttempts > 2) {
+                    return if (onLauncher) fail("Stub: $label would not open.")
+                    else fail("Stub: opened $label but landed in " +
+                        "${obs.app.ifBlank { "another app" }} instead.")
+                }
+                if (!onLauncher) openAppTried = false
             }
             if (!launched) {
                 // Fast path first (fix1): resolve the label through
@@ -183,7 +208,7 @@ class StubPlanner : LocalPlanner {
                     return finish(listOf(PlanAction("swipe", dir = "up",
                         expect = Expect(Expect.Kind.ANY_CHANGE))), "Opening the app drawer", false)
                 }
-                return finish(emptyList(), "Stub: could not find $label on this screen.", true)
+                return fail("Stub: could not find $label on this screen.")
             }
             // Launched but the new window has not settled yet: wait via re-plan.
             return finish(emptyList(), "", false)
@@ -205,7 +230,7 @@ class StubPlanner : LocalPlanner {
                         ?.let { PlanAction("tap", node = it.id) }
                 }
                 if (taps.size != digits.length)
-                    return finish(emptyList(), "Stub: timer keypad is incomplete.", true)
+                    return fail("Stub: timer keypad is incomplete.")
                 digitsEntered = true
                 val withExpect = taps.dropLast(1) + taps.last().copy(expect = Expect(Expect.Kind.ANY_CHANGE))
                 return finish(withExpect, "Entering $digits on the timer keypad", false)
@@ -219,7 +244,7 @@ class StubPlanner : LocalPlanner {
         } ?: obs.nodes.firstOrNull { it.text.equals("Timer", true) || it.desc.equals("Timer", true) }
         if (timerTab != null) return finish(listOf(PlanAction("tap", node = timerTab.id,
             expect = Expect(Expect.Kind.ANY_CHANGE))), "Opening the Timer tab", false)
-        return finish(emptyList(), "Stub: no Timer tab or keypad in $label.", true)
+        return fail("Stub: no Timer tab or keypad in $label.")
     }
 
     companion object {

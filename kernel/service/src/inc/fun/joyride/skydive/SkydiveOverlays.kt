@@ -10,7 +10,12 @@ import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /** The cursor, ink and messages never intercept user touches. */
-internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: Long) : AutoCloseable {
+internal class SkydiveOverlays(
+    private val ax: SkydiveWindows,
+    announcementMs: Long,
+    /** fix2: tapping the overlay's Stop chip ends the session. */
+    private val onStopRequested: (() -> Unit)? = null,
+) : AutoCloseable {
     private val wm = ax.getSystemService(WindowManager::class.java)!!
     private fun dp(v: Int) = (v * ax.resources.displayMetrics.density).roundToInt()
     private fun layout(w: Int, h: Int, flags: Int) = WindowManager.LayoutParams(w, h, TYPE_ACCESSIBILITY_OVERLAY,
@@ -60,14 +65,50 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
             .apply { setMargins(dp(16), topInset + dp(8), dp(16), dp(48)) })
     }
 
+    // fix2: a tappable Stop chip in its OWN touchable window (the main
+    // layer is FLAG_NOT_TOUCHABLE by design). Visible exactly while a
+    // local stage line is showing, i.e. while a session runs.
+    private val stopChip = TextView(ax).apply {
+        background = GradientDrawable().apply {
+            setColor(0xd9a4261f.toInt())
+            cornerRadius = dp(14).toFloat()
+            setStroke(maxOf(1, dp(1) - 1), 0x55ffffff)
+        }
+        text = "Stop"
+        textSize = 12f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(Color.WHITE)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        setPadding(dp(12), dp(5), dp(12), dp(5))
+        visibility = View.GONE
+        setOnClickListener { onStopRequested?.invoke() }
+    }
+    private var stopAdded = false
+
     /** Show the local loop's current stage next to the session visuals. */
     fun setStatus(text: String) {
         if (text.isBlank()) {
             status.visibility = View.GONE
+            stopChip.visibility = View.GONE
         } else {
             status.text = text
             status.visibility = View.VISIBLE
+            if (onStopRequested != null) showStopChip()
         }
+    }
+
+    private fun showStopChip() {
+        if (!stopAdded) {
+            val params = layout(WRAP_CONTENT, WRAP_CONTENT, 0).apply {
+                gravity = Gravity.TOP or Gravity.END
+                x = dp(16)
+                y = topInset + dp(56)
+            }
+            runCatching { wm.addView(stopChip, params) }
+            stopAdded = true
+        }
+        stopChip.visibility = View.VISIBLE
     }
     init {
         pointer.connecting()
@@ -137,6 +178,10 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
 
     override fun close() {
         targetChanged(false)
+        if (stopAdded && stopChip.parent != null) {
+            runCatching { wm.removeViewImmediate(stopChip) }
+        }
+        stopAdded = false
         if (layer.parent != null) wm.removeViewImmediate(layer)
     }
 }

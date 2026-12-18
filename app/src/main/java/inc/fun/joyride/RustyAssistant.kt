@@ -166,11 +166,21 @@ class RustyAssistSession(context: Context) : VoiceInteractionSession(context) {
             Toast.makeText(context, "A task is already running.", Toast.LENGTH_SHORT).show()
             return
         }
-        val spec = ModelCatalog.ALL.firstOrNull { ModelStore.isInstalled(context, it) }
+        // fix2: the shared planner choice (PlannerPrefs), resolved the
+        // same way as every other entry point.
+        val choice = PlannerPrefs.load(context)
+        val resolution = inc.`fun`.joyride.skydive.PlannerResolution.resolve(
+            choice.kind, choice.modelId) { ModelStore.isInstalled(context, it) }
+        if (resolution is inc.`fun`.joyride.skydive.PlannerResolution.MissingModel) {
+            Toast.makeText(context,
+                "The ${resolution.spec.displayName} model is not downloaded yet.",
+                Toast.LENGTH_LONG).show()
+            return
+        }
         context.startForegroundService(Intent(context, SkydiveForeground::class.java)
             .putExtra("assist_task", task)
-            .putExtra("planner", if (spec == null) "stub" else "llama")
-            .putExtra("model", spec?.id))
+            .putExtra("planner", choice.kind)
+            .putExtra("model", choice.modelId))
         hide()
     }
 }

@@ -5,9 +5,6 @@ import inc.`fun`.joyride.skydive.WakeWord
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -97,51 +94,41 @@ object VoiceStore {
 
     /**
      * Download, pin-verify, and selectively extract one voice model.
-     * [onProgress] receives (bytesDownloaded, totalBytes) for the
-     * download phase. Throws on any failure; a failed model is never
-     * marked installed.
+     * [onProgress] receives (stage, bytesDone, bytesTotal) — extraction
+     * reports decompressed bytes processed against a total of -1 (a tar
+     * stream's unpacked size is not known up front). Throws on any
+     * failure; a failed model is never marked installed, and a failed
+     * TRANSFER keeps the partial file so a retry resumes (fix2).
      */
     suspend fun download(
         context: Context,
         spec: VoiceSpec,
-        onProgress: (downloaded: Long, total: Long) -> Unit,
-    ): Unit = withContext(Dispatchers.IO) {
+        onProgress: (stage: DownloadEngine.Stage, done: Long, total: Long) -> Unit,
+    ) {
         val root = dir(context, spec)
         val part = File(root, spec.archiveName + ".part")
-        val digest = MessageDigest.getInstance("SHA-256")
-        var downloaded = 0L
-        var lastReport = 0L
-        try {
-            val connection = URL(spec.url).openConnection() as HttpURLConnection
-            connection.connectTimeout = 30_000
-            connection.readTimeout = 60_000
-            connection.instanceFollowRedirects = true
-            connection.connect()
-            check(connection.responseCode in 200..299) {
-                "Download failed: HTTP ${connection.responseCode}"
+        DownloadEngine.fetch(spec.url, part, spec.sizeBytes) { done, total ->
+            onProgress(DownloadEngine.Stage.DOWNLOADING, done, total)
+        }
+        val sha = withContext(Dispatchers.IO) {
+            DownloadEngine.sha256(part) { done, total ->
+                onProgress(DownloadEngine.Stage.VERIFYING, done, total)
             }
-            connection.inputStream.use { input ->
-                FileOutputStream(part).use { output ->
-                    val buffer = ByteArray(1 shl 16)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        digest.update(buffer, 0, read)
-                        downloaded += read
-                        if (downloaded - lastReport >= 4_194_304L) {
-                            lastReport = downloaded
-                            onProgress(downloaded, spec.sizeBytes)
-                        }
-                    }
+        }
+        if (part.length() != spec.sizeBytes || sha != spec.sha256) {
+            val got = part.length()
+            part.delete()
+            throw IllegalStateException(
+                "Voice model pin mismatch for ${spec.archiveName}: got $got bytes " +
+                    "(want ${spec.sizeBytes}), sha256 $sha")
+        }
+        var installed = false
+        try {
+            withContext(Dispatchers.IO) {
+                extract(part, root, spec) { processed ->
+                    onProgress(DownloadEngine.Stage.EXTRACTING, processed, -1)
                 }
             }
-            val sha = digest.digest().joinToString("") { "%02x".format(it) }
-            check(downloaded == spec.sizeBytes && sha == spec.sha256) {
-                "Voice model pin mismatch for ${spec.archiveName}: got $downloaded bytes " +
-                    "(want ${spec.sizeBytes}), sha256 $sha"
-            }
-            extract(part, root, spec)
             if (spec.id == VoiceCatalog.KWS.id) {
                 // The wake keyword for this model's BPE vocabulary,
                 // tokenized with its own sentencepiece model and verified
@@ -149,15 +136,21 @@ object VoiceStore {
                 File(root, "keywords.txt").writeText(WakeWord.KEYWORD_LINE + "\n")
             }
             File(root, ".installed").writeText(spec.sha256)
+            installed = true
+            onProgress(DownloadEngine.Stage.DONE, spec.sizeBytes, spec.sizeBytes)
         } finally {
-            part.delete()
+            // The archive is deleted only once its contents are safely
+            // installed; an extraction failure keeps the verified
+            // archive so a retry skips straight back to extracting.
+            if (installed) part.delete()
         }
     }
 
     /** Extract only the kept entries, stripping the archive's top folder. */
-    private fun extract(archive: File, root: File, spec: VoiceSpec) {
+    private fun extract(archive: File, root: File, spec: VoiceSpec, onBytes: (Long) -> Unit) {
         FileInputStream(archive).use { fileIn ->
-            BZip2CompressorInputStream(fileIn).use { bz ->
+            val counting = CountingStream(fileIn)
+            BZip2CompressorInputStream(counting).use { bz ->
                 TarArchiveInputStream(bz).use { tar ->
                     val buffer = ByteArray(1 shl 16)
                     while (true) {
@@ -180,12 +173,25 @@ object VoiceStore {
                                 output.write(buffer, 0, read)
                             }
                         }
+                        onBytes(counting.count)
                     }
                 }
             }
+            onBytes(counting.count)
         }
         check(spec.keepFiles.all { File(root, it).isFile }) {
             "Extraction incomplete for ${spec.id}"
         }
+    }
+
+    /** Counts compressed bytes pulled through the bzip2 layer. */
+    private class CountingStream(input: java.io.InputStream) :
+        java.io.FilterInputStream(input) {
+        var count = 0L
+            private set
+
+        override fun read(): Int = super.read().also { if (it >= 0) count++ }
+        override fun read(b: ByteArray, off: Int, len: Int): Int =
+            super.read(b, off, len).also { if (it > 0) count += it }
     }
 }

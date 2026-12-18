@@ -66,15 +66,28 @@ class LocalActivity : Activity() {
     private lateinit var assistantStatus: TextView
     private lateinit var assistantButton: Button
     private lateinit var visionStatus: TextView
+    private lateinit var visionDownloadButton: Button
+    private lateinit var voiceDownloadButton: Button
     private lateinit var voiceStatus: TextView
     private lateinit var wakeButton: Button
     private lateinit var statusStage: TextView
     private lateinit var statusDetail: TextView
     private lateinit var statusSteps: TextView
+    private lateinit var stopButton: Button
     private lateinit var logView: TextView
     private lateinit var logScroll: ScrollView
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var pendingBenchmark = 0
+    // fix2: the planner choice, captured in start() BEFORE the
+    // projection-consent round-trip and used verbatim when the result
+    // comes back — never re-read from the spinner after an async gap.
+    private var pendingPlannerKind: String? = null
+    private var pendingModelId: String? = null
+    // fix2: per-section download errors, kept on screen (with a Retry
+    // button) instead of evaporating into a toast.
+    private var modelError: String? = null
+    private var voiceError: String? = null
+    private var visionError: String? = null
     private var downloading = false
 
     private val statusListener: () -> Unit = { runOnUiThread { renderStatus() } }
@@ -132,6 +145,17 @@ class LocalActivity : Activity() {
         root.spaced(statusDetail, topDp = 2)
         statusSteps = TextView(this).apply { textSize = 13f }
         root.spaced(statusSteps, topDp = 2)
+        // fix2: a Stop control in the status area. The same stop is on
+        // the session overlay chip and the session notification.
+        stopButton = Button(this).apply {
+            text = "Stop session"
+            visibility = View.GONE
+            setOnClickListener {
+                startService(Intent(this@LocalActivity, SkydiveForeground::class.java)
+                    .setAction("stop"))
+            }
+        }
+        root.spaced(stopButton, topDp = 6, height = dp(44))
         logView = TextView(this).apply {
             textSize = 11f
             typeface = Typeface.MONOSPACE
@@ -164,9 +188,17 @@ class LocalActivity : Activity() {
         plannerSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@LocalActivity,
                 android.R.layout.simple_spinner_dropdown_item, spinnerLabels)
+            // Restore the saved choice (fix2): the picker and every
+            // session entry point share PlannerPrefs as the one home
+            // for this choice.
+            setSelection(PlannerPrefs.spinnerIndex(PlannerPrefs.load(this@LocalActivity)))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) =
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                    val spec = if (pos <= 0) null else ModelCatalog.ALL[pos - 1]
+                    PlannerPrefs.save(this@LocalActivity,
+                        if (spec == null) "stub" else "llama", spec?.id)
                     refreshModelUi()
+                }
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
         }
@@ -188,10 +220,11 @@ class LocalActivity : Activity() {
         root.spaced(sectionHeader("Voice"), topDp = 20)
         voiceStatus = TextView(this).apply { textSize = 13f }
         root.spaced(voiceStatus, topDp = 4)
-        root.spaced(Button(this).apply {
+        voiceDownloadButton = Button(this).apply {
             text = "Download voice models"
             setOnClickListener { downloadVoice() }
-        }, topDp = 6)
+        }
+        root.spaced(voiceDownloadButton, topDp = 6)
         wakeButton = Button(this).apply {
             setOnClickListener { toggleWake() }
         }
@@ -205,10 +238,11 @@ class LocalActivity : Activity() {
         root.spaced(sectionHeader("Vision fallback"), topDp = 20)
         visionStatus = TextView(this).apply { textSize = 13f }
         root.spaced(visionStatus, topDp = 4)
-        root.spaced(Button(this).apply {
+        visionDownloadButton = Button(this).apply {
             text = "Download vision model"
             setOnClickListener { downloadVision() }
-        }, topDp = 6)
+        }
+        root.spaced(visionDownloadButton, topDp = 6)
 
         // --- Default assistant (Phase 5): ROLE_ASSISTANT flow. ---
         root.spaced(sectionHeader("Default assistant"), topDp = 20)
@@ -286,10 +320,25 @@ class LocalActivity : Activity() {
     private fun renderStatus() {
         if (!::statusStage.isInitialized) return
         val snap = LocalStatus.snapshot()
-        statusStage.text = snap.stage
+        // fix2: Thinking shows its elapsed seconds and token count —
+        // a moving state, never a static label that reads as a hang.
+        statusStage.text = if (snap.thinkingSinceMs >= 0) {
+            val elapsedS = (android.os.SystemClock.elapsedRealtime() - snap.thinkingSinceMs) / 1000
+            "${snap.stage} · ${elapsedS}s · ${snap.thinkingTokens} tokens"
+        } else {
+            snap.stage
+        }
         statusDetail.text = snap.detail
-        statusSteps.text = "Steps: ${snap.steps} · Actions: ${snap.actions}" +
-            if (snap.running) " · Running" else ""
+        statusSteps.text = buildString {
+            append("Steps: ${snap.steps} · Actions: ${snap.actions}")
+            if (snap.running) append(" · Running")
+            if (snap.lastPlanMs >= 0) append(" · Last plan ${snap.lastPlanMs} ms")
+            if (snap.planMedianMs >= 0) append(" · Plan median ${snap.planMedianMs} ms")
+            if (snap.stepMedianMs >= 0) append(" · Step median ${snap.stepMedianMs} ms")
+        }
+        if (::stopButton.isInitialized) {
+            stopButton.visibility = if (snap.running) View.VISIBLE else View.GONE
+        }
         logView.text = if (snap.log.isEmpty()) "No session yet this launch."
             else snap.log.joinToString("\n")
         logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
@@ -304,38 +353,57 @@ class LocalActivity : Activity() {
             return
         }
         val installed = ModelStore.isInstalled(this, spec)
-        modelStatus.text = if (installed) {
-            "Model installed (${spec.license})."
-        } else {
-            "Model not downloaded yet (${spec.license}). " +
+        modelStatus.text = when {
+            modelError != null -> modelError
+            installed -> "Model installed (${spec.license})."
+            else -> "Model not downloaded yet (${spec.license}). " +
                 "It is fetched once, checked against its pinned SHA-256, " +
                 "and stored privately on this phone."
         }
+        downloadButton.text = if (modelError != null) "Retry download" else "Download model"
         downloadButton.visibility = if (installed || downloading) View.GONE else View.VISIBLE
+    }
+
+    /** Stage label for the shared download progress UI (fix2). */
+    private fun stageText(
+        name: String,
+        stage: DownloadEngine.Stage,
+        done: Long,
+        total: Long,
+    ): String = when (stage) {
+        DownloadEngine.Stage.DOWNLOADING ->
+            "Downloading $name: ${done / 1_000_000} MB of ${total / 1_000_000} MB"
+        DownloadEngine.Stage.VERIFYING ->
+            "Verifying $name: ${done / 1_000_000} MB of ${total / 1_000_000} MB"
+        DownloadEngine.Stage.EXTRACTING ->
+            "Extracting $name: ${done / 1_000_000} MB processed"
+        DownloadEngine.Stage.DONE -> "$name installed."
     }
 
     private fun downloadSelected() {
         val spec = selectedSpec() ?: return
         if (downloading) return
         downloading = true
+        modelError = null
         downloadButton.visibility = View.GONE
         downloadProgress.visibility = View.VISIBLE
         downloadProgress.progress = 0
         scope.launch {
+            var stage = DownloadEngine.Stage.DOWNLOADING
             try {
-                ModelStore.download(this@LocalActivity, spec) { done, total ->
+                ModelStore.download(this@LocalActivity, spec) { st, done, total ->
+                    stage = st
                     runOnUiThread {
                         downloadProgress.progress =
                             if (total > 0) (done * 1000 / total).toInt() else 0
-                        modelStatus.text = "Downloading: ${done / 1_000_000} MB of " +
-                            "${total / 1_000_000} MB"
+                        modelStatus.text = stageText(spec.displayName, st, done, total)
                     }
                 }
                 Toast.makeText(this@LocalActivity, "Model downloaded and verified.",
                     Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
-                Toast.makeText(this@LocalActivity, "Download failed: ${e.message}",
-                    Toast.LENGTH_LONG).show()
+                modelError = "Download stopped while ${stage.name.lowercase()}: " +
+                    "${e.message} Progress is saved — Retry resumes where it stopped."
             } finally {
                 downloading = false
                 downloadProgress.visibility = View.GONE
@@ -391,13 +459,21 @@ class LocalActivity : Activity() {
         if (!::visionStatus.isInitialized) return
         val spec = inc.`fun`.joyride.skydive.VisionCatalog.DEFAULT
         val missing = spec.files.filter { !ModelStore.isInstalled(this, it) }
-        visionStatus.text = if (missing.isEmpty()) {
-            "Vision model installed (${spec.displayName}). Used only when " +
-                "the screen tree cannot support the next step."
-        } else {
-            "Vision model not downloaded (${spec.displayName}). " +
-                "It lets Rusty look at the screen when the control tree " +
-                "comes up empty — pictures, unlabeled icons, canvas areas."
+        visionStatus.text = when {
+            visionError != null -> visionError
+            missing.isEmpty() ->
+                "Vision model installed (${spec.displayName}). Used only when " +
+                    "the screen tree cannot support the next step."
+            else ->
+                "Vision model not downloaded (${spec.displayName}). " +
+                    "It lets Rusty look at the screen when the control tree " +
+                    "comes up empty — pictures, unlabeled icons, canvas areas."
+        }
+        if (::visionDownloadButton.isInitialized) {
+            visionDownloadButton.text =
+                if (visionError != null) "Retry download" else "Download vision model"
+            visionDownloadButton.visibility =
+                if (missing.isEmpty() || downloading) View.GONE else View.VISIBLE
         }
     }
 
@@ -410,25 +486,27 @@ class LocalActivity : Activity() {
             return
         }
         downloading = true
+        visionError = null
         downloadProgress.visibility = View.VISIBLE
         downloadProgress.progress = 0
         scope.launch {
+            var stage = DownloadEngine.Stage.DOWNLOADING
             try {
                 for (file in missing) {
-                    ModelStore.download(this@LocalActivity, file) { done, total ->
+                    ModelStore.download(this@LocalActivity, file) { st, done, total ->
+                        stage = st
                         runOnUiThread {
                             downloadProgress.progress =
                                 if (total > 0) (done * 1000 / total).toInt() else 0
-                            visionStatus.text = "Downloading ${file.displayName}: " +
-                                "${done / 1_000_000} MB of ${total / 1_000_000} MB"
+                            visionStatus.text = stageText(file.displayName, st, done, total)
                         }
                     }
                 }
                 Toast.makeText(this@LocalActivity, "Vision model downloaded and verified.",
                     Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
-                Toast.makeText(this@LocalActivity, "Vision download failed: ${e.message}",
-                    Toast.LENGTH_LONG).show()
+                visionError = "Download stopped while ${stage.name.lowercase()}: " +
+                    "${e.message} Progress is saved — Retry resumes where it stopped."
             } finally {
                 downloading = false
                 downloadProgress.visibility = View.GONE
@@ -442,7 +520,15 @@ class LocalActivity : Activity() {
     private fun refreshVoiceUi() {
         if (!::voiceStatus.isInitialized) return
         val missing = VoiceStore.missing(this)
-        voiceStatus.text = if (missing.isEmpty()) {
+        if (::voiceDownloadButton.isInitialized) {
+            voiceDownloadButton.text =
+                if (voiceError != null) "Retry download" else "Download voice models"
+            voiceDownloadButton.visibility =
+                if (missing.isEmpty() || downloading) View.GONE else View.VISIBLE
+        }
+        voiceStatus.text = if (voiceError != null) {
+            voiceError
+        } else if (missing.isEmpty()) {
             "Voice models installed: speech recognition, wake word, and " +
                 "Kokoro voice. Everything is heard and spoken on this phone."
         } else {
@@ -465,25 +551,27 @@ class LocalActivity : Activity() {
             return
         }
         downloading = true
+        voiceError = null
         downloadProgress.visibility = View.VISIBLE
         downloadProgress.progress = 0
         scope.launch {
+            var stage = DownloadEngine.Stage.DOWNLOADING
             try {
                 for (spec in missing) {
-                    VoiceStore.download(this@LocalActivity, spec) { done, total ->
+                    VoiceStore.download(this@LocalActivity, spec) { st, done, total ->
+                        stage = st
                         runOnUiThread {
                             downloadProgress.progress =
                                 if (total > 0) (done * 1000 / total).toInt() else 0
-                            voiceStatus.text = "Downloading ${spec.displayName}: " +
-                                "${done / 1_000_000} MB of ${total / 1_000_000} MB"
+                            voiceStatus.text = stageText(spec.displayName, st, done, total)
                         }
                     }
                 }
                 Toast.makeText(this@LocalActivity, "Voice models downloaded and verified.",
                     Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
-                Toast.makeText(this@LocalActivity, "Voice download failed: ${e.message}",
-                    Toast.LENGTH_LONG).show()
+                voiceError = "Download stopped while ${stage.name.lowercase()}: " +
+                    "${e.message} Progress is saved — Retry resumes where it stopped."
             } finally {
                 downloading = false
                 downloadProgress.visibility = View.GONE
@@ -576,6 +664,10 @@ class LocalActivity : Activity() {
                 Toast.LENGTH_LONG).show()
             return
         }
+        // Capture the choice NOW (fix2): the consent round-trip below
+        // is an async gap across which the spinner must not be re-read.
+        pendingPlannerKind = if (spec == null) "stub" else "llama"
+        pendingModelId = spec?.id
         val manager = getSystemService(MediaProjectionManager::class.java)!!
         val prompt = if (Build.VERSION.SDK_INT >= 34) {
             manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
@@ -601,12 +693,18 @@ class LocalActivity : Activity() {
             Toast.makeText(this, "Screen sharing was not allowed.", Toast.LENGTH_SHORT).show()
             return
         }
-        val spec = selectedSpec()
+        // Use the choice captured in start() (fix2); fall back to the
+        // persisted choice, never to a fresh spinner read.
+        val choice = if (pendingPlannerKind != null) {
+            PlannerPrefs.Choice(pendingPlannerKind!!, pendingModelId)
+        } else {
+            PlannerPrefs.load(this)
+        }
         startForegroundService(Intent(this, SkydiveForeground::class.java)
             .putExtra("projection", data)
             .putExtra("local_task", taskInput.text.toString())
-            .putExtra("planner", if (spec == null) "stub" else "llama")
-            .putExtra("model", spec?.id)
+            .putExtra("planner", choice.kind)
+            .putExtra("model", choice.modelId)
             .putExtra("benchmark", pendingBenchmark))
         finish()
     }

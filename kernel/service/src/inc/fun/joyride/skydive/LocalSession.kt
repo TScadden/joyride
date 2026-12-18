@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import kotlin.coroutines.resume
 
@@ -41,6 +42,9 @@ internal class LocalSession(
     private val planner: LocalPlanner = StubPlanner(),
     private val vision: VisionConsult? = null,
     private val seed: Observation? = null,
+    /** fix2: the resolved planner's display name, printed in the
+     *  session header so the active brain is never a guess. */
+    private val plannerLabel: String = planner.javaClass.simpleName,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     @Volatile private var stopped = false
@@ -81,10 +85,15 @@ internal class LocalSession(
     private fun finish(message: String, failed: Boolean) {
         LocalStatus.update(
             stage = if (failed) "Failed" else "Done", detail = message,
-            steps = plans, actions = totalActions, running = false)
+            steps = plans, actions = totalActions, running = false,
+            planMedianMs = median(planTimes), stepMedianMs = median(stepTimes),
+            thinkingSinceMs = -1)
         owner.localStage(if (failed) "Failed" else "Done")
         owner.end(message)
     }
+
+    private fun median(values: List<Long>): Long =
+        if (values.isEmpty()) -1 else values.sorted()[values.size / 2]
 
     private fun describe(action: PlanAction, obs: Observation): String {
         val node = if (action.node >= 0) obs.node(action.node) else null
@@ -112,7 +121,11 @@ internal class LocalSession(
         val sessionStart = SystemClock.elapsedRealtime()
         lastProgressMs = sessionStart
         LocalStatus.reset()
-        logi("local session start task='$task' seed=${seed != null}")
+        // The active planner, in the header from the first second: a
+        // session must never run a different brain than the screen
+        // says it is running (fix2, Root Cause A).
+        LocalStatus.update(detail = "Planner: $plannerLabel")
+        logi("local session start task='$task' planner=$plannerLabel seed=${seed != null}")
         owner.connected(false)
         var lastResult = "none"
         var emptyPlans = 0
@@ -208,12 +221,44 @@ internal class LocalSession(
             if (!VisionTrigger.isTreeBare(obs)) visionTapJustLanded = false
             val serializeMs = SystemClock.elapsedRealtime() - stepStart
             val planStart = SystemClock.elapsedRealtime()
-            stage("Thinking", planner.javaClass.simpleName)
+            stage("Thinking", plannerLabel)
+            // fix2: Thinking must visibly MOVE. A ticker publishes the
+            // elapsed seconds and tokens generated so far to both the
+            // status screen and the overlay while generation runs.
+            LocalStatus.update(thinkingSinceMs = planStart, thinkingTokens = 0)
+            val ticker = scope.launch {
+                while (true) {
+                    delay(THINK_TICK_MS)
+                    val elapsedS = (SystemClock.elapsedRealtime() - planStart) / 1000
+                    LocalStatus.update(thinkingTokens = PlannerProgress.tokens)
+                    owner.localStage("Thinking · ${elapsedS}s · " +
+                        "${PlannerProgress.tokens} tokens")
+                }
+            }
             // Planners may block (Phase 2 runs a model); never on Main.
-            val plan = withContext(Dispatchers.Default) { planner.plan(task, obs) }
+            // Hard per-step timeout: a generation that produces no plan
+            // inside the bound ends the session loudly instead of
+            // sitting on "Thinking" forever. Cancellation is
+            // cooperative — the orphaned native generation finishes in
+            // the background and its plan is dropped with the session.
+            val plan = try {
+                withTimeoutOrNull(PLAN_TIMEOUT_MS) {
+                    withContext(Dispatchers.Default) { planner.plan(task, obs) }
+                }
+            } finally {
+                ticker.cancel()
+                LocalStatus.update(thinkingSinceMs = -1, thinkingTokens = 0)
+            }
+            if (plan == null) {
+                logSummary(sessionStart)
+                finish("Planning timed out after ${PLAN_TIMEOUT_MS / 1000}s — " +
+                    "$plannerLabel produced no plan", failed = true)
+                return
+            }
             val planMs = SystemClock.elapsedRealtime() - planStart
             planTimes += planMs
             plans++
+            LocalStatus.update(lastPlanMs = planMs, planMedianMs = median(planTimes))
             logi("local step obs=${obs.obsId} gen=${obs.windowGen} app=${obs.app} " +
                 "nodes=${obs.nodes.size} truncated=${obs.truncated} serialize=${serializeMs}ms plan=${planMs}ms " +
                 "plan_id=${plan.planId} actions=${plan.actions.size} done=${plan.done} say='${plan.say}'")
@@ -222,6 +267,13 @@ internal class LocalSession(
                 Log.w(TAG, "local plan for stale obs ${plan.forObs}, re-planning")
                 lastResult = "failed"
                 continue
+            }
+            if (plan.failed) {
+                // A planner reporting failure (fix2) ends the session
+                // AS a failure — never as a quiet "Done".
+                logSummary(sessionStart)
+                finish(plan.say.ifBlank { "Planner failed" }, failed = true)
+                return
             }
             if (plan.needVision) {
                 // The planner asked for eyes (Phase 3): consult vision
@@ -263,6 +315,7 @@ internal class LocalSession(
             lastResult = outcome
             val stepTotal = SystemClock.elapsedRealtime() - stepStart
             stepTimes += stepTotal
+            LocalStatus.update(stepMedianMs = median(stepTimes))
             logi("local step result=$outcome step_total=${stepTotal}ms")
             if (outcome == "type_failed") {
                 // Loud, with the reasons — never a silent retry loop.
@@ -322,10 +375,9 @@ internal class LocalSession(
      * session with per-stage medians, next to the per-step lines above.
      */
     private fun logSummary(sessionStart: Long) {
-        fun median(values: List<Long>): Long =
-            if (values.isEmpty()) -1 else values.sorted()[values.size / 2]
-        logi("local summary planner=${planner.javaClass.simpleName} handled_by=$handledBy " +
+        logi("local summary planner=$plannerLabel handled_by=$handledBy " +
             "vision_consults=$visionConsults " +
+            "vision_rate=${if (plans > 0) visionConsults * 100 / plans else 0}% " +
             "total_ms=${SystemClock.elapsedRealtime() - sessionStart} plans=$plans " +
             "actions=$totalActions plan_median_ms=${median(planTimes)} " +
             "step_median_ms=${median(stepTimes)}")
@@ -371,15 +423,18 @@ internal class LocalSession(
             }
             if (action.expect.kind != Expect.Kind.NONE) {
                 val verifyStart = SystemClock.elapsedRealtime()
-                val after = awaitObservation(before)
+                val after = awaitObservation(before, action.expect.kind)
                 val verified = after != null && TreeDiff.verify(action.expect, before, after)
                 logi("local verify expect=${action.expect.kind} ok=$verified " +
                     "verify=${SystemClock.elapsedRealtime() - verifyStart}ms")
                 if (!verified) return "failed"
                 if (after != null) before = after
             } else {
-                delay(SETTLE_MS)
-                LocalCapture.capture(ax, owner, obs.obsId, "ok")?.let { before = it }
+                // fix2: event-driven settle. The old code always paid
+                // a fixed 250 ms wait here; now the step proceeds the
+                // moment the tree is stable and only polls (briefly)
+                // while it keeps changing.
+                awaitStable(before)?.let { before = it }
             }
         }
         return "ok"
@@ -422,8 +477,16 @@ internal class LocalSession(
     }
 
     /** Poll the tree until it changes or the verify budget runs out. */
-    private suspend fun awaitObservation(before: Observation): Observation? {
-        val deadline = SystemClock.elapsedRealtime() + VERIFY_TIMEOUT_MS
+    private suspend fun awaitObservation(before: Observation, kind: Expect.Kind): Observation? {
+        // Change-class expects resolve the moment the tree moves, so
+        // their budget only bounds a genuinely dead screen; text
+        // results can legitimately take longer to land.
+        val budget = if (kind == Expect.Kind.TEXT_PRESENT) {
+            VERIFY_TIMEOUT_MS
+        } else {
+            VERIFY_CHANGE_TIMEOUT_MS
+        }
+        val deadline = SystemClock.elapsedRealtime() + budget
         var latest: Observation? = null
         while (alive && SystemClock.elapsedRealtime() < deadline) {
             delay(VERIFY_POLL_MS)
@@ -432,6 +495,28 @@ internal class LocalSession(
             latest = next
             if (next.windowGen != before.windowGen ||
                 TreeDiff.signatures(next) != TreeDiff.signatures(before)) return next
+        }
+        return latest
+    }
+
+    /**
+     * Wait until the tree stops changing, then return the freshest
+     * capture. Returns immediately when the first capture already
+     * matches [before] — the common case, and the one the old fixed
+     * settle wait taxed on every action.
+     */
+    private suspend fun awaitStable(before: Observation): Observation? {
+        owner.observe()
+        var latest = LocalCapture.capture(ax, owner, before.obsId, "ok") ?: return null
+        if (TreeDiff.signatures(latest) == TreeDiff.signatures(before)) return latest
+        val deadline = SystemClock.elapsedRealtime() + STABLE_TIMEOUT_MS
+        while (alive && SystemClock.elapsedRealtime() < deadline) {
+            delay(STABLE_POLL_MS)
+            owner.observe()
+            val next = LocalCapture.capture(ax, owner, before.obsId, "ok") ?: return latest
+            val stable = TreeDiff.signatures(next) == TreeDiff.signatures(latest)
+            latest = next
+            if (stable) return latest
         }
         return latest
     }
@@ -509,7 +594,13 @@ internal class LocalSession(
         private const val MAX_VISION_CONSULTS = 3
         private const val IDLE_TIMEOUT_MS = 90_000L
         private const val SETTLE_MS = 250L
-        private const val VERIFY_POLL_MS = 75L
+        private const val VERIFY_POLL_MS = 50L
         private const val VERIFY_TIMEOUT_MS = 1500L
+        private const val VERIFY_CHANGE_TIMEOUT_MS = 1000L
+        private const val STABLE_TIMEOUT_MS = 400L
+        private const val STABLE_POLL_MS = 50L
+        /** Hard per-step planning bound (fix2): 60 s for one plan. */
+        private const val PLAN_TIMEOUT_MS = 60_000L
+        private const val THINK_TICK_MS = 500L
     }
 }
