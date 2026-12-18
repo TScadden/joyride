@@ -114,7 +114,7 @@ class SkydiveForeground : android.app.Service() {
     private fun startLocal(task: String, projection: Intent) {
         runCatching {
             val manager = getSystemService(MediaProjectionManager::class.java)!!
-            localProjection = manager.getMediaProjection(Activity.RESULT_OK, projection).apply {
+            localProjection = manager.getMediaProjection(Activity.RESULT_OK, projection)!!.apply {
                 registerCallback(object : MediaProjection.Callback() {
                     override fun onStop() { main.post { end("Screen sharing stopped") } }
                 }, main)
