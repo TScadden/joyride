@@ -44,10 +44,20 @@ object ModelStore {
         DownloadEngine.fetch(spec.url, part, spec.sizeBytes) { done, total ->
             onProgress(DownloadEngine.Stage.DOWNLOADING, done, total)
         }
-        val sha = withContext(Dispatchers.IO) {
-            DownloadEngine.sha256(part) { done, total ->
-                onProgress(DownloadEngine.Stage.VERIFYING, done, total)
+        val sha = try {
+            withContext(Dispatchers.IO) {
+                DownloadEngine.sha256(part) { done, total ->
+                    onProgress(DownloadEngine.Stage.VERIFYING, done, total)
+                }
             }
+        } catch (e: DownloadEngine.VerifyStalledException) {
+            // The file is complete on disk (fetch guarantees the
+            // pinned size before verify runs); Retry re-verifies it
+            // in place instead of downloading again (fix3).
+            throw IllegalStateException(
+                "Verification stalled for ${spec.fileName}: ${e.message} " +
+                    "The downloaded file is complete on disk — Retry re-verifies " +
+                    "it without downloading again.", e)
         }
         if (part.length() != spec.sizeBytes || sha != spec.sha256) {
             val got = part.length()

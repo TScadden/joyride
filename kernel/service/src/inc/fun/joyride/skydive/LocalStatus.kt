@@ -12,6 +12,15 @@ import java.util.concurrent.CopyOnWriteArrayList
  * session runs, and the Local task screen renders the whole snapshot
  * (it survives the session, so the last run's story is still there when
  * the screen is reopened).
+ *
+ * fix3: the in-flight planner phase ("Loading model · 62% · 4s",
+ * "Reading screen · 412/1180 tokens · 6s", "Writing plan · 23 tokens ·
+ * 2s") rides here as [Snapshot.phaseText], refreshed by the session's
+ * phase ticker — one label per phase, each with its own clock, so a
+ * stall is attributable at a glance. And the terminal state is part of
+ * the contract: a session that ends — by finishing, failing, or being
+ * STOPPED — always lands here with running=false and its outcome, so
+ * no surface can keep calling a dead session alive.
  */
 object LocalStatus {
     data class Snapshot(
@@ -21,14 +30,12 @@ object LocalStatus {
         val actions: Int,
         val running: Boolean,
         val log: List<String>,
-        /** fix2: live timing so a wait is visible, never dead air. */
+        /** Live timing so a wait is visible, never dead air. */
         val lastPlanMs: Long = -1,
         val planMedianMs: Long = -1,
         val stepMedianMs: Long = -1,
-        /** Elapsed-realtime start of the in-flight plan call, or -1. */
-        val thinkingSinceMs: Long = -1,
-        /** Tokens generated so far by the in-flight generation. */
-        val thinkingTokens: Int = 0,
+        /** fix3: the in-flight planner phase label, or "" when idle. */
+        val phaseText: String = "",
     )
 
     private const val MAX_LOG = 120
@@ -41,14 +48,13 @@ object LocalStatus {
     @Volatile private var lastPlanMs = -1L
     @Volatile private var planMedianMs = -1L
     @Volatile private var stepMedianMs = -1L
-    @Volatile private var thinkingSinceMs = -1L
-    @Volatile private var thinkingTokens = 0
+    @Volatile private var phaseText = ""
     private val lines = ArrayDeque<String>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
     fun snapshot(): Snapshot = synchronized(lines) {
         Snapshot(stage, detail, steps, actions, running, lines.toList(),
-            lastPlanMs, planMedianMs, stepMedianMs, thinkingSinceMs, thinkingTokens)
+            lastPlanMs, planMedianMs, stepMedianMs, phaseText)
     }
 
     fun reset() {
@@ -61,8 +67,7 @@ object LocalStatus {
         lastPlanMs = -1
         planMedianMs = -1
         stepMedianMs = -1
-        thinkingSinceMs = -1
-        thinkingTokens = 0
+        phaseText = ""
         notifyChanged()
     }
 
@@ -75,8 +80,7 @@ object LocalStatus {
         lastPlanMs: Long? = null,
         planMedianMs: Long? = null,
         stepMedianMs: Long? = null,
-        thinkingSinceMs: Long? = null,
-        thinkingTokens: Int? = null,
+        phaseText: String? = null,
     ) {
         if (stage != null) this.stage = stage
         if (detail != null) this.detail = detail
@@ -86,8 +90,7 @@ object LocalStatus {
         if (lastPlanMs != null) this.lastPlanMs = lastPlanMs
         if (planMedianMs != null) this.planMedianMs = planMedianMs
         if (stepMedianMs != null) this.stepMedianMs = stepMedianMs
-        if (thinkingSinceMs != null) this.thinkingSinceMs = thinkingSinceMs
-        if (thinkingTokens != null) this.thinkingTokens = thinkingTokens
+        if (phaseText != null) this.phaseText = phaseText
         notifyChanged()
     }
 

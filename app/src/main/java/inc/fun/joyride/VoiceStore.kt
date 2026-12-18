@@ -95,10 +95,10 @@ object VoiceStore {
     /**
      * Download, pin-verify, and selectively extract one voice model.
      * [onProgress] receives (stage, bytesDone, bytesTotal) — extraction
-     * reports decompressed bytes processed against a total of -1 (a tar
-     * stream's unpacked size is not known up front). Throws on any
-     * failure; a failed model is never marked installed, and a failed
-     * TRANSFER keeps the partial file so a retry resumes (fix2).
+     * reports compressed bytes consumed against the archive's size
+     * (fix3). Throws on any failure; a failed model is never marked
+     * installed, and a failed TRANSFER keeps the partial file so a
+     * retry resumes (fix2).
      */
     suspend fun download(
         context: Context,
@@ -110,10 +110,21 @@ object VoiceStore {
         DownloadEngine.fetch(spec.url, part, spec.sizeBytes) { done, total ->
             onProgress(DownloadEngine.Stage.DOWNLOADING, done, total)
         }
-        val sha = withContext(Dispatchers.IO) {
-            DownloadEngine.sha256(part) { done, total ->
-                onProgress(DownloadEngine.Stage.VERIFYING, done, total)
+        val sha = try {
+            withContext(Dispatchers.IO) {
+                DownloadEngine.sha256(part) { done, total ->
+                    onProgress(DownloadEngine.Stage.VERIFYING, done, total)
+                }
             }
+        } catch (e: DownloadEngine.VerifyStalledException) {
+            // The archive is complete on disk (fetch guarantees the
+            // pinned size before verify runs) — a stall here must not
+            // cost a re-download. The .part file stays; Retry lands
+            // back on this same verify within a second.
+            throw IllegalStateException(
+                "Verification stalled for ${spec.displayName}: ${e.message} " +
+                    "The downloaded file is complete on disk — Retry re-verifies " +
+                    "it without downloading again.", e)
         }
         if (part.length() != spec.sizeBytes || sha != spec.sha256) {
             val got = part.length()
@@ -125,8 +136,8 @@ object VoiceStore {
         var installed = false
         try {
             withContext(Dispatchers.IO) {
-                extract(part, root, spec) { processed ->
-                    onProgress(DownloadEngine.Stage.EXTRACTING, processed, -1)
+                extract(part, root, spec) { processed, archiveBytes ->
+                    onProgress(DownloadEngine.Stage.EXTRACTING, processed, archiveBytes)
                 }
             }
             if (spec.id == VoiceCatalog.KWS.id) {
@@ -146,10 +157,35 @@ object VoiceStore {
         }
     }
 
-    /** Extract only the kept entries, stripping the archive's top folder. */
-    private fun extract(archive: File, root: File, spec: VoiceSpec, onBytes: (Long) -> Unit) {
+    /**
+     * Extract only the kept entries, stripping the archive's top folder.
+     *
+     * fix3 (field report Dec 18, 2026): this pass presented as a frozen
+     * "Verifying: 310 MB of 310 MB" for 4+ minutes. Two causes, both
+     * fixed here: (1) progress was reported only when a KEPT entry
+     * finished writing, and a tar stream must decompress every byte
+     * before the kept entries too — the ASR archive's unkept fp32
+     * duplicates and test wavs are most of its bulk — so the stage
+     * label sat stale at the last verify value for the whole pass;
+     * (2) the bzip2 bit reader was fed by a raw FileInputStream, whose
+     * small reads starve commons-compress's decoder. Now the stream
+     * is buffered (256 KB) and [onBytes] fires CONTINUOUSLY from the
+     * counting stream — compressed bytes consumed of the archive's
+     * total — including while skipping unkept entries, so the
+     * Extracting stage appears the moment extraction starts and moves
+     * the whole time.
+     */
+    internal fun extract(
+        archive: File,
+        root: File,
+        spec: VoiceSpec,
+        onBytes: (done: Long, total: Long) -> Unit,
+    ) {
+        val total = archive.length()
         FileInputStream(archive).use { fileIn ->
-            val counting = CountingStream(fileIn)
+            val counting = CountingStream(java.io.BufferedInputStream(fileIn, 1 shl 18)) { done ->
+                onBytes(done, total)
+            }
             BZip2CompressorInputStream(counting).use { bz ->
                 TarArchiveInputStream(bz).use { tar ->
                     val buffer = ByteArray(1 shl 16)
@@ -173,25 +209,40 @@ object VoiceStore {
                                 output.write(buffer, 0, read)
                             }
                         }
-                        onBytes(counting.count)
+                        onBytes(counting.count, total)
                     }
                 }
             }
-            onBytes(counting.count)
+            onBytes(counting.count, total)
         }
         check(spec.keepFiles.all { File(root, it).isFile }) {
             "Extraction incomplete for ${spec.id}"
         }
     }
 
-    /** Counts compressed bytes pulled through the bzip2 layer. */
-    private class CountingStream(input: java.io.InputStream) :
-        java.io.FilterInputStream(input) {
+    /**
+     * Counts compressed bytes pulled through the bzip2 layer and
+     * reports them (throttled to 1 MB steps) as they flow — including
+     * bytes belonging to entries that will be skipped.
+     */
+    private class CountingStream(
+        input: java.io.InputStream,
+        private val onProgress: (Long) -> Unit,
+    ) : java.io.FilterInputStream(input) {
         var count = 0L
             private set
+        private var lastReport = 0L
 
-        override fun read(): Int = super.read().also { if (it >= 0) count++ }
+        private fun track(n: Long) {
+            count += n
+            if (count - lastReport >= 1_048_576L) {
+                lastReport = count
+                onProgress(count)
+            }
+        }
+
+        override fun read(): Int = super.read().also { if (it >= 0) track(1) }
         override fun read(b: ByteArray, off: Int, len: Int): Int =
-            super.read(b, off, len).also { if (it > 0) count += it }
+            super.read(b, off, len).also { if (it > 0) track(it.toLong()) }
     }
 }

@@ -320,14 +320,11 @@ class LocalActivity : Activity() {
     private fun renderStatus() {
         if (!::statusStage.isInitialized) return
         val snap = LocalStatus.snapshot()
-        // fix2: Thinking shows its elapsed seconds and token count —
-        // a moving state, never a static label that reads as a hang.
-        statusStage.text = if (snap.thinkingSinceMs >= 0) {
-            val elapsedS = (android.os.SystemClock.elapsedRealtime() - snap.thinkingSinceMs) / 1000
-            "${snap.stage} · ${elapsedS}s · ${snap.thinkingTokens} tokens"
-        } else {
-            snap.stage
-        }
+        // fix3: while the planner is in a phase (loading, prefill,
+        // decode) the phase label — with its own elapsed clock — is
+        // the headline; the plain stage shows otherwise. A stall is
+        // attributable to a phase at a glance.
+        statusStage.text = snap.phaseText.ifBlank { snap.stage }
         statusDetail.text = snap.detail
         statusSteps.text = buildString {
             append("Steps: ${snap.steps} · Actions: ${snap.actions}")
@@ -364,6 +361,22 @@ class LocalActivity : Activity() {
         downloadButton.visibility = if (installed || downloading) View.GONE else View.VISIBLE
     }
 
+    /**
+     * Error line for a stopped download (fix2, refined in fix3): the
+     * suffix matches the stage — a transfer resumes mid-file, an
+     * extraction resumes from the kept verified archive, and a verify
+     * stall needs no suffix because the store's message already says
+     * the file is complete on disk and Retry re-verifies it in place.
+     */
+    private fun downloadErrorText(stage: DownloadEngine.Stage, e: Exception): String =
+        "Download stopped while ${stage.name.lowercase()}: ${e.message}" + when (stage) {
+            DownloadEngine.Stage.DOWNLOADING ->
+                " Progress is saved — Retry resumes where it stopped."
+            DownloadEngine.Stage.EXTRACTING ->
+                " The verified download is kept — Retry resumes from extraction."
+            else -> ""
+        }
+
     /** Stage label for the shared download progress UI (fix2). */
     private fun stageText(
         name: String,
@@ -376,7 +389,8 @@ class LocalActivity : Activity() {
         DownloadEngine.Stage.VERIFYING ->
             "Verifying $name: ${done / 1_000_000} MB of ${total / 1_000_000} MB"
         DownloadEngine.Stage.EXTRACTING ->
-            "Extracting $name: ${done / 1_000_000} MB processed"
+            if (total > 0) "Extracting $name: ${done / 1_000_000} MB of ${total / 1_000_000} MB"
+            else "Extracting $name: ${done / 1_000_000} MB processed"
         DownloadEngine.Stage.DONE -> "$name installed."
     }
 
@@ -402,8 +416,7 @@ class LocalActivity : Activity() {
                 Toast.makeText(this@LocalActivity, "Model downloaded and verified.",
                     Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
-                modelError = "Download stopped while ${stage.name.lowercase()}: " +
-                    "${e.message} Progress is saved — Retry resumes where it stopped."
+                modelError = downloadErrorText(stage, e)
             } finally {
                 downloading = false
                 downloadProgress.visibility = View.GONE
@@ -505,8 +518,7 @@ class LocalActivity : Activity() {
                 Toast.makeText(this@LocalActivity, "Vision model downloaded and verified.",
                     Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
-                visionError = "Download stopped while ${stage.name.lowercase()}: " +
-                    "${e.message} Progress is saved — Retry resumes where it stopped."
+                visionError = downloadErrorText(stage, e)
             } finally {
                 downloading = false
                 downloadProgress.visibility = View.GONE
@@ -570,8 +582,7 @@ class LocalActivity : Activity() {
                 Toast.makeText(this@LocalActivity, "Voice models downloaded and verified.",
                     Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
-                voiceError = "Download stopped while ${stage.name.lowercase()}: " +
-                    "${e.message} Progress is saved — Retry resumes where it stopped."
+                voiceError = downloadErrorText(stage, e)
             } finally {
                 downloading = false
                 downloadProgress.visibility = View.GONE

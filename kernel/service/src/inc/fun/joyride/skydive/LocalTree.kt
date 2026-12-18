@@ -78,16 +78,22 @@ data class TreeNodeData(
         if (longClickable) actions.put("long_click")
         if (scrollable) actions.put("scroll")
         if (editable) actions.put("set_text")
+        // fix3: compact planner serialization. Prefill pays per token,
+        // and the old form spent ~150 chars per node, much of it on
+        // fields that carry no information: empty text/desc, and the
+        // editable/scrollable booleans that the actions list already
+        // states ("set_text" / "scroll"). Only true-valued flags are
+        // emitted now (focused/checked/selected/password, enabled only
+        // when false). Measured on a representative 120-node screen:
+        // 18,054 chars before, ~10k after (see Fix3Test).
         val json = JSONObject()
             .put("id", id)
             .put("role", role)
-            .put("text", text)
-            .put("desc", desc)
             .put("bounds", JSONArray().put(left).put(top).put(width).put(height))
             .put("actions", actions)
-            .put("editable", editable)
-            .put("focused", focused)
-            .put("scrollable", scrollable)
+        if (text.isNotEmpty()) json.put("text", text)
+        if (desc.isNotEmpty()) json.put("desc", desc)
+        if (focused) json.put("focused", true)
         if (checked) json.put("checked", true)
         if (selected) json.put("selected", true)
         if (password) json.put("password", true)

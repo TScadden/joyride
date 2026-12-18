@@ -258,20 +258,39 @@ class SkydiveForeground : android.app.Service() {
 
     fun end(reason: String? = null) {
         if (active !== this) return
+        // fix3: stop the session FIRST. LocalSession.stop() flips the
+        // cancel state, abandons any in-flight generation, and writes
+        // the terminal "Stopped" state synchronously — the proof of
+        // ending exists BEFORE any UI comes down. The old order tore
+        // the overlays down first and stopped the session almost as
+        // an afterthought; in the field that read as: Stop makes
+        // everything disappear while the session keeps going.
+        val session = local
+        local = null
+        session?.stop()
+        val message = reason ?: when {
+            session != null -> LocalStatus.snapshot().stage
+                .takeIf { it == "Stopped" } ?: "Session ended"
+            else -> "Session ended"
+        }
+        // The end pill shows the outcome briefly (Stopped, or the
+        // finish reason) and closes the main overlay layer itself.
+        // It is the LAST visual of the session, shown only after the
+        // session is confirmed dead above — the UI disappearing is
+        // the end of the stop, never the beginning of it.
+        val pillShown = (session != null || reason != null) &&
+            controls?.showEndPill(message) == true
         current.value = null
         ax.clearBinding()
         generation = -1
         main.removeCallbacksAndMessages(null)
         gesture?.cancel()
         runCatching { unregisterReceiver(locked) }
-        local?.stop()
-        local = null
         localProjection?.stop()
         localProjection = null
-        controls?.close()
+        if (!pillShown) controls?.close()
         StartWidget.refresh(this)
         if (reason == null) StartWidget.sessionCompleted(this)
-        val message = reason ?: "Session ended"
         if (reason != null) Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
         Log.i("Joyride", message)
         stopForeground(STOP_FOREGROUND_REMOVE)

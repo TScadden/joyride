@@ -40,19 +40,47 @@ import kotlinx.coroutines.runBlocking
  *   Generation stops at the closing brace of the plan object, so a step
  *   costs roughly the plan's own tokens, not the token cap.
  *
+ * fix3: the load is no longer buried inside the first plan call —
+ * [preload] runs it at session start under its own LOADING phase, and
+ * generation reports its PREFILL (prompt-progress events) and DECODE
+ * phases separately through [PlannerProgress], with the full timing
+ * breakdown logged per generation. The engine runs on the device's
+ * performance cores ([ThreadPolicy]) with a 2048-token logical batch.
+ * [abandon] drops an in-flight generation when the session is stopped:
+ * consumption halts at the next event, and a result that still arrives
+ * is discarded here and again at the session's post-plan checkpoint.
+ *
  * plan() blocks; [LocalSession] calls it off the main thread.
  */
 class LlamaPlanner(
     context: Context,
     private val spec: ModelSpec,
     private val modelFile: File,
-) : LocalPlanner {
+) : LocalPlanner, SessionWarmup, CancellablePlanner {
     private val appContext = context.applicationContext
     private var planCounter = 0L
     private val history = ArrayList<String>()
     private var pendingSummary: String? = null
 
+    /** fix3: set by [abandon]; an in-flight generation drops its result. */
+    @Volatile private var abandoned = false
+
+    override fun abandon() {
+        abandoned = true
+    }
+
+    /** fix3: load the model NOW (session start), under the LOADING phase. */
+    override fun preload() {
+        if (!modelFile.isFile) return
+        try {
+            ensureLoaded()
+        } catch (e: Exception) {
+            Log.w(TAG, "llama preload failed for ${spec.id}; first plan will retry", e)
+        }
+    }
+
     override fun plan(task: String, obs: Observation): ActionPlan {
+        abandoned = false
         val planId = ++planCounter
         pendingSummary?.let {
             history += "step ${planId - 1}: $it -> result: ${obs.lastResult}"
@@ -68,13 +96,26 @@ class LlamaPlanner(
             return fail(planId, obs, "The on-device model failed to load: ${e.message}")
         }
         val prompt = buildPrompt(task, obs)
-        var result = PlanValidator.parseAndValidate(generate(loaded, prompt), obs, planId)
-        if (result is PlanValidator.Result.Invalid) {
-            Log.w(TAG, "llama plan rejected for obs ${obs.obsId}: ${result.errors}")
-            val repair = prompt + "\n\nYour previous reply was rejected by the validator:\n" +
-                result.errors.joinToString("\n") { "- $it" } +
-                "\nReply again with ONLY the corrected JSON object."
-            result = PlanValidator.parseAndValidate(generate(loaded, repair), obs, planId)
+        // fix3: the prompt's real size, per step — prefill pays for
+        // every char here, so the log carries what the step cost to
+        // read (the engine's own token counts land in the gen line).
+        Log.i(TAG, "llama prompt obs=${obs.obsId} nodes=${obs.nodes.size} " +
+            "prompt_chars=${prompt.length + SYSTEM_PROMPT.length}")
+        var result = try {
+            var r = PlanValidator.parseAndValidate(generate(loaded, prompt), obs, planId)
+            if (r is PlanValidator.Result.Invalid) {
+                Log.w(TAG, "llama plan rejected for obs ${obs.obsId}: ${r.errors}")
+                val repair = prompt + "\n\nYour previous reply was rejected by the validator:\n" +
+                    r.errors.joinToString("\n") { "- $it" } +
+                    "\nReply again with ONLY the corrected JSON object."
+                r = PlanValidator.parseAndValidate(generate(loaded, repair), obs, planId)
+            }
+            r
+        } catch (drop: Abandoned) {
+            // fix3: the session was stopped mid-generation. The plan
+            // is dropped here; the session's own checkpoint terminates
+            // it as Stopped before this result is ever read.
+            return fail(planId, obs, "Stopped")
         }
         return when (result) {
             is PlanValidator.Result.Ok -> {
@@ -123,23 +164,45 @@ class LlamaPlanner(
         return sb.toString()
     }
 
-    private fun ensureLoaded(): Model =
+    private fun ensureLoaded(): Model {
+        // Already resident (the common case after the session-start
+        // preload): no LOADING phase, no cost.
+        LlamaModelSlot.peek("planner:${spec.id}")?.let { return it }
         // Through the shared slot (Phase 3): if the vision model was
         // consulted since, this reloads the planner — one resident
         // llama.cpp model at a time, by llama-bro's own rule.
-        LlamaModelSlot.acquire("planner:${spec.id}") {
-            val start = SystemClock.elapsedRealtime()
-            val loaded = runBlocking {
-                LlamaBro.create(appContext).loadModel(
-                    ModelSource.file(modelFile.absolutePath),
-                ) {
-                    contextSize = ContextSize.Fixed(CONTEXT_TOKENS)
-                    threads = THREADS
+        val epoch = PlannerProgress.beginLoad()
+        try {
+            val loaded = LlamaModelSlot.acquire("planner:${spec.id}") {
+                val start = SystemClock.elapsedRealtime()
+                val threadCount = ThreadPolicy.deviceThreadCount()
+                val model = runBlocking {
+                    LlamaBro.create(appContext).loadModel(
+                        ModelSource.file(modelFile.absolutePath),
+                        onProgress = { progress ->
+                            if (progress is com.suhel.llamabro.LoadProgress.Loading) {
+                                PlannerProgress.onLoadProgress(epoch, progress.fraction)
+                            }
+                        },
+                    ) {
+                        contextSize = ContextSize.Fixed(CONTEXT_TOKENS)
+                        threads = threadCount
+                        batchSize = BATCH_SIZE
+                    }
                 }
+                Log.i(TAG, "llama load model=${spec.id} " +
+                    "ms=${SystemClock.elapsedRealtime() - start} threads=$threadCount " +
+                    "batch=$BATCH_SIZE ubatch=$MICRO_BATCH_DEFAULT ctx=$CONTEXT_TOKENS " +
+                    "device=${model.loadReport.deviceName} backend=${model.loadReport.backend}")
+                model
             }
-            Log.i(TAG, "llama load model=${spec.id} ms=${SystemClock.elapsedRealtime() - start}")
-            loaded
+            PlannerProgress.loadDone(epoch)
+            return loaded
+        } catch (e: Exception) {
+            PlannerProgress.loadFailed(epoch)
+            throw e
         }
+    }
 
     /** One generation; returns the raw reply text. Timings are logged. */
     private fun generate(model: Model, userPrompt: String): String = runBlocking {
@@ -156,17 +219,29 @@ class LlamaPlanner(
         var timings: Timings? = null
         var finishReason = "eos"
         val start = SystemClock.elapsedRealtime()
-        // fix2: publish live progress (elapsed + tokens so far) so the
-        // Thinking state visibly moves, and record HOW generation ended
-        // — a runaway generation that never closes its JSON shows up
-        // here as finish=max_tokens at the cap, step after step.
-        PlannerProgress.begin()
+        var firstTokenMs = -1L
+        // fix3: generation publishes its PHASES through PlannerProgress
+        // — PREFILL from the engine's prompt-progress events (llama.cpp
+        // evaluates the prompt in batches; the events carry processed/
+        // total/cached), DECODE from the first content token — and the
+        // full timing breakdown is recorded at the end. A stop
+        // (abandon) halts consumption at the next event; the native
+        // request is cancelled with the flow, and any result that
+        // still lands is dropped by plan() and the session checkpoint.
+        val epoch = PlannerProgress.beginGeneration()
         try {
             model.chat(request).collect { event ->
+                if (abandoned) throw Abandoned()
                 when (event) {
+                    is ChatEvent.PromptProgress ->
+                        PlannerProgress.onPromptProgress(epoch,
+                            event.processed, event.total, event.cached)
                     is ChatEvent.ContentDelta -> {
+                        if (firstTokenMs < 0) {
+                            firstTokenMs = SystemClock.elapsedRealtime() - start
+                        }
                         text.append(event.delta)
-                        PlannerProgress.onToken()
+                        PlannerProgress.onToken(epoch)
                         if (PlanValidator.hasCompleteObject(text)) throw Complete()
                     }
                     is ChatEvent.Done -> timings = event.timings
@@ -176,29 +251,74 @@ class LlamaPlanner(
         } catch (complete: Complete) {
             // Stopped at the closing brace of the plan object, as designed.
             finishReason = "grammar_close"
+        } catch (drop: Abandoned) {
+            PlannerProgress.endWithError(epoch)
+            throw drop
         } catch (e: Exception) {
-            PlannerProgress.end("error")
+            PlannerProgress.endWithError(epoch)
             throw e
         }
+        val genMs = SystemClock.elapsedRealtime() - start
         val t = timings
         if (finishReason == "eos" && t != null && t.predictedTokens >= MAX_OUTPUT_TOKENS) {
             finishReason = "max_tokens"
         }
-        PlannerProgress.end(finishReason)
-        Log.i(TAG, "llama gen ms=${SystemClock.elapsedRealtime() - start} " +
-            "prompt_tokens=${t?.promptTokens} cached=${t?.cachedTokens} " +
-            "predicted=${t?.predictedTokens} pred_tps=${t?.predictedPerSecond} " +
-            "finish=$finishReason tokens=${PlannerProgress.lastTokens}")
+        // Timing breakdown (fix3). The engine's own numbers win when
+        // the Done event carried them; on the grammar_close path the
+        // collection stops before Done, so prompt counts fall back to
+        // the last prompt-progress event and prefill to the measured
+        // time-to-first-token (prefill + first decode).
+        val ttftMs = if (firstTokenMs >= 0) firstTokenMs else genMs
+        val promptProcessed = t?.promptTokens ?: PlannerProgress.promptProcessed
+        val promptCached = t?.cachedTokens ?: PlannerProgress.promptCached
+        val engineTotal = (t?.promptTokens ?: 0) + (t?.cachedTokens ?: 0)
+        val promptTotal = if (engineTotal > 0) engineTotal else PlannerProgress.promptTotal
+        val prefillMs = if (t != null && t.promptPerSecond > 0) {
+            (t.promptTokens / t.promptPerSecond * 1000).toLong()
+        } else ttftMs
+        val decodeTps = t?.predictedPerSecond ?: 0.0
+        val stats = PlannerProgress.GenStats(
+            promptTokens = promptProcessed,
+            cachedTokens = promptCached,
+            prefillMs = prefillMs,
+            ttftMs = ttftMs,
+            decodeTokens = PlannerProgress.tokens,
+            decodeTps = decodeTps,
+            finishReason = finishReason,
+        )
+        PlannerProgress.endGeneration(epoch, stats)
+        Log.i(TAG, "llama gen ms=$genMs prompt_tokens=$promptTotal " +
+            "processed=$promptProcessed cached=$promptCached prefill_ms=$prefillMs " +
+            "ttft_ms=$ttftMs predicted=${stats.decodeTokens} decode_tps=$decodeTps " +
+            "finish=$finishReason")
         text.toString()
     }
 
     /** Control-flow only: the plan object is complete; stop generating. */
     private class Complete : Exception()
 
+    /** Control-flow only: the session was stopped; drop this generation. */
+    private class Abandoned : Exception()
+
     companion object {
         private const val TAG = "Joyride"
-        private const val CONTEXT_TOKENS = 4096
-        private const val THREADS = 4
+        // fix3: 8192 (was 4096). The compact observation (fix3) cut a
+        // dense screen's prompt from ~5.4k to ~3k tokens, but the
+        // system prompt plus a full history on a dense screen could
+        // still crowd 4096 — an over-long prompt fails the request,
+        // which presented as another silent stall. The KV cost of the
+        // headroom is ~150 MB at 8192 for the 3B; the phone has it.
+        private const val CONTEXT_TOKENS = 8192
+        // fix3: the logical batch for prompt processing — llama.cpp's
+        // own default (2048), up from llama-bro's phone default of
+        // 512, so a multi-thousand-token prompt is offered to the
+        // engine in fewer, larger batches. The physical micro-batch
+        // stays at llama-bro's 512: its own on-phone measurements
+        // (llama-bro finding F10) found bigger micro-batches did not
+        // help. Thread count is NOT a constant anymore: it comes from
+        // ThreadPolicy (the device's performance-core count).
+        private const val BATCH_SIZE = 2048
+        private const val MICRO_BATCH_DEFAULT = 512
         // fix2: plans are at most 6 short actions; 384 tokens is ample
         // headroom and caps the worst-case step. The closing-brace stop
         // still ends most generations far earlier.
@@ -209,7 +329,7 @@ class LlamaPlanner(
         // Authored to the §2.1 protocol as implemented by LocalTree /
         // ActionPlan (SCOPE.md ships no verbatim prompt; see class doc).
         const val SYSTEM_PROMPT = """You are Rusty, an on-device phone agent. You control the phone one step at a time.
-You are given a task and an observation of the current screen as JSON. The observation lists UI nodes; each node has an id, role, text, desc, bounds, and the actions it supports ("click", "long_click", "scroll", "set_text"). Node 1 is the window root; never tap it.
+You are given a task and an observation of the current screen as JSON. The observation lists UI nodes; each node has an id, role, bounds, and the actions it supports ("click", "long_click", "scroll", "set_text"). A node's "text" and "desc" appear only when non-empty; a node is editable when its actions include "set_text", scrollable when they include "scroll", and "focused":true marks the focused node. Node 1 is the window root; never tap it.
 Reply with ONE JSON object only, no other text:
 {"actions":[ ... ], "say":"...", "done":false, "need_vision":false}
 Each action is one of:

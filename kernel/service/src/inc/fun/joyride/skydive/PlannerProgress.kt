@@ -1,20 +1,84 @@
 package inc.`fun`.joyride.skydive
 
 /**
- * fix2: live generation progress, published by planners while they
- * generate so the session can show a Thinking state that MOVES —
- * elapsed time and tokens so far — instead of a static label that is
- * indistinguishable from a hang (field report Dec 18, 2026).
+ * Live planner progress, split by PHASE (fix3).
  *
- * Also carries the last generation's finish reason and token count:
- * a runaway generation (never closing the plan JSON, burning to the
- * token cap every step) must be diagnosable from the session log.
+ * fix2 made Thinking a moving state (elapsed + tokens), but the field
+ * screenshot of Dec 18, 2026 — "Thinking · 15s · 0 tokens" — proved the
+ * remaining blindness: with zero tokens generated, the elapsed time is
+ * being burned BEFORE generation, in model load or prompt prefill, and
+ * a single "Thinking" label cannot say which. This tracker therefore
+ * models the three phases a plan call passes through —
+ *
+ *   LOADING  (weights coming off disk; fraction when the engine reports it)
+ *   PREFILL  ("Reading screen": prompt tokens processed / total, fed by
+ *             llama.cpp's prompt-progress events, which batch)
+ *   DECODE   ("Writing plan": tokens generated so far)
+ *
+ * — each with its own clock, so a stall is attributable to a phase at a
+ * glance on the status screen and the overlay pill. It also records the
+ * last generation's full timing breakdown (prompt tokens, cached
+ * tokens, prefill ms, time to first token, decode tok/s, finish
+ * reason) for the session log and summary.
+ *
+ * Epochs guard against orphans: every phase run is stamped with an
+ * epoch, and [invalidate] (called when a session is stopped) bumps it,
+ * so a generation orphaned by a stop can no longer write progress into
+ * a later session's UI. Pure Kotlin (monotonic clock is injectable)
+ * so the state machine runs under the JVM unit tests.
  */
 object PlannerProgress {
+    enum class Phase { NONE, LOADING, PREFILL, DECODE }
+
+    /** The last completed generation's timing breakdown. */
+    data class GenStats(
+        /** Prompt tokens actually processed this step (`prompt_n`). */
+        val promptTokens: Int,
+        /** Prompt tokens reused from the engine's prompt cache (`cache_n`). */
+        val cachedTokens: Int,
+        /** Time spent processing the prompt, ms. */
+        val prefillMs: Long,
+        /** Time from generation start to the first generated token, ms. */
+        val ttftMs: Long,
+        /** Tokens generated. */
+        val decodeTokens: Int,
+        /** Decode speed, tokens per second (0 when the engine reported none). */
+        val decodeTps: Double,
+        /** "grammar_close" | "eos" | "max_tokens" | "error". */
+        val finishReason: String,
+    ) {
+        val promptTotalTokens get() = promptTokens + cachedTokens
+    }
+
+    /** Injectable monotonic clock (ms); tests drive a fake one. */
+    internal var nowMs: () -> Long = { System.nanoTime() / 1_000_000 }
+
+    @Volatile private var epoch = 0
+
+    @Volatile var phase: Phase = Phase.NONE
+        private set
+
+    @Volatile private var phaseStartMs = 0L
+    @Volatile private var generationStartMs = 0L
+
+    /** Load fraction 0..1 while LOADING, or -1 when the engine gives none. */
+    @Volatile var loadFraction: Float = -1f
+        private set
+
+    @Volatile var promptProcessed: Int = 0
+        private set
+
+    @Volatile var promptTotal: Int = 0
+        private set
+
+    @Volatile var promptCached: Int = 0
+        private set
+
+    /** Tokens generated so far by the in-flight generation. */
     @Volatile var tokens: Int = 0
         private set
 
-    @Volatile var generating: Boolean = false
+    @Volatile var lastStats: GenStats? = null
         private set
 
     /** "grammar_close" | "eos" | "max_tokens" | "error" | "" (none yet). */
@@ -24,18 +88,157 @@ object PlannerProgress {
     @Volatile var lastTokens: Int = 0
         private set
 
-    fun begin() {
+    @Volatile var lastLoadMs: Long = -1
+        private set
+
+    val generating: Boolean get() = phase == Phase.PREFILL || phase == Phase.DECODE
+
+    /** The current epoch; a new one starts with every phase run. */
+    fun currentEpoch(): Int = epoch
+
+    private fun nextEpoch(): Int {
+        epoch += 1
+        return epoch
+    }
+
+    // --- Loading ------------------------------------------------------------
+
+    /** Begin the LOADING phase; returns the epoch to report against. */
+    fun beginLoad(): Int {
+        val e = nextEpoch()
+        phase = Phase.LOADING
+        phaseStartMs = nowMs()
+        loadFraction = -1f
+        return e
+    }
+
+    fun onLoadProgress(e: Int, fraction: Float) {
+        if (e != epoch || phase != Phase.LOADING) return
+        loadFraction = fraction.coerceIn(0f, 1f)
+    }
+
+    /** The load finished (or was already resident); LOADING ends. */
+    fun loadDone(e: Int) {
+        if (e != epoch || phase != Phase.LOADING) return
+        lastLoadMs = nowMs() - phaseStartMs
+        phase = Phase.NONE
+        loadFraction = -1f
+    }
+
+    fun loadFailed(e: Int) {
+        if (e == epoch && phase == Phase.LOADING) phase = Phase.NONE
+    }
+
+    // --- Generation -----------------------------------------------------------
+
+    /** Begin a generation: PREFILL until the first token lands. */
+    fun beginGeneration(): Int {
+        val e = nextEpoch()
+        phase = Phase.PREFILL
+        generationStartMs = nowMs()
+        phaseStartMs = generationStartMs
+        promptProcessed = 0
+        promptTotal = 0
+        promptCached = 0
         tokens = 0
-        generating = true
+        return e
     }
 
-    fun onToken() {
-        tokens++
+    /** llama.cpp prompt-progress: the prompt is evaluated in batches. */
+    fun onPromptProgress(e: Int, processed: Int, total: Int, cached: Int) {
+        if (e != epoch || phase != Phase.PREFILL) return
+        promptProcessed = processed
+        if (total > 0) promptTotal = total
+        promptCached = cached
     }
 
-    fun end(finishReason: String) {
-        generating = false
-        lastFinishReason = finishReason
+    /** One generated token; the first one ends PREFILL and starts DECODE. */
+    fun onToken(e: Int) {
+        if (e != epoch) return
+        if (phase == Phase.PREFILL) {
+            phase = Phase.DECODE
+            phaseStartMs = nowMs()
+        }
+        if (phase == Phase.DECODE) tokens++
+    }
+
+    fun endGeneration(e: Int, stats: GenStats) {
+        if (e == epoch) {
+            phase = Phase.NONE
+            lastStats = stats
+        }
+        lastFinishReason = stats.finishReason
+        lastTokens = stats.decodeTokens
+    }
+
+    fun endWithError(e: Int) {
+        if (e == epoch) phase = Phase.NONE
+        lastFinishReason = "error"
         lastTokens = tokens
+    }
+
+    /**
+     * Orphan guard: a stopped session invalidates its epoch, so a
+     * generation still finishing in the background can no longer move
+     * this state — its events arrive with a stale epoch and are dropped.
+     */
+    fun invalidate() {
+        nextEpoch()
+        phase = Phase.NONE
+        loadFraction = -1f
+    }
+
+    // --- Presentation ---------------------------------------------------------
+
+    fun phaseElapsedMs(): Long =
+        if (phase == Phase.NONE) 0 else nowMs() - phaseStartMs
+
+    /** Time from generation start to now (or to the first token once decoding). */
+    fun generationElapsedMs(): Long =
+        if (generationStartMs == 0L) 0 else nowMs() - generationStartMs
+
+    /**
+     * The one-line phase label for the status screen and the overlay
+     * pill, with the phase's own elapsed seconds:
+     * "Loading model · 62% · 4s", "Reading screen · 412/1180 tokens · 6s",
+     * "Writing plan · 23 tokens · 2s". Empty when no phase is active.
+     */
+    fun label(): String {
+        val secs = phaseElapsedMs() / 1000
+        return when (phase) {
+            Phase.NONE -> ""
+            Phase.LOADING -> buildString {
+                append("Loading model")
+                if (loadFraction >= 0f) append(" · ${(loadFraction * 100).toInt()}%")
+                append(" · ${secs}s")
+            }
+            Phase.PREFILL -> buildString {
+                append("Reading screen")
+                if (promptTotal > 0) append(" · $promptProcessed/$promptTotal tokens")
+                append(" · ${secs}s")
+            }
+            Phase.DECODE -> "Writing plan · $tokens tokens · ${secs}s"
+        }
+    }
+
+    /**
+     * The per-phase-aware timeout message (fix3): the same 60 s bound,
+     * but the failure string names the phase that ate it and how far
+     * it got, so a stall report is diagnosable from the screenshot.
+     */
+    fun timeoutMessage(timeoutMs: Long, plannerLabel: String): String {
+        val secs = timeoutMs / 1000
+        return when (phase) {
+            Phase.LOADING ->
+                "Loading model timed out after ${secs}s — $plannerLabel was still loading"
+            Phase.PREFILL ->
+                "Prefill timed out after ${secs}s — $promptProcessed of " +
+                    (if (promptTotal > 0) "$promptTotal" else "an unknown number of") +
+                    " prompt tokens processed"
+            Phase.DECODE ->
+                "Writing plan timed out after ${secs}s — $tokens tokens generated"
+            Phase.NONE ->
+                "Planning timed out after ${secs}s — $plannerLabel produced no plan"
+        }
     }
 }

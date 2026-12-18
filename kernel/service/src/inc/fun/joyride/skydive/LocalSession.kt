@@ -2,6 +2,7 @@ package inc.`fun`.joyride.skydive
 
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -47,12 +48,22 @@ internal class LocalSession(
     private val plannerLabel: String = planner.javaClass.simpleName,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    @Volatile private var stopped = false
+    /**
+     * fix3: the one real stop/terminal state. [stop] flips it, the
+     * loop's checkpoints read it, and every exit path terminates
+     * through it (first-wins) — a stopped or finished session ALWAYS
+     * publishes its terminal state, so no surface can go on calling
+     * it alive (the Dec 18, 2026 "Stop doesn't stop" field failure).
+     */
+    private val control = SessionControl()
+    private var sessionStartMs = 0L
     private var obsCounter = 0L
     private var totalActions = 0
     private var plans = 0
     private val planTimes = ArrayList<Long>()
     private val stepTimes = ArrayList<Long>()
+    private val prefillTimes = ArrayList<Long>()
+    private val ttftTimes = ArrayList<Long>()
     private var typeFailure: String? = null
     private var commandTried = false
     private var handledBy = "planner"
@@ -81,16 +92,42 @@ internal class LocalSession(
         LocalStatus.log(message)
     }
 
-    /** End the session with the outcome on every visible surface. */
-    private fun finish(message: String, failed: Boolean) {
+    /**
+     * Terminate the session (first-wins through [control]) and write
+     * the terminal state to every visible surface. Whoever wins the
+     * termination owns the write; later calls are no-ops, so a stop
+     * racing a finish can never overwrite the real outcome.
+     */
+    private fun terminate(kind: SessionControl.Kind, message: String) {
+        if (!control.terminate(kind, message)) return
+        if (sessionStartMs > 0) logSummary(sessionStartMs)
+        // Read the EFFECTIVE kind back: a recorded stop promotes any
+        // racing ending to STOPPED inside control, and the surfaces
+        // must show what control decided.
         LocalStatus.update(
-            stage = if (failed) "Failed" else "Done", detail = message,
+            stage = when (control.kind) {
+                SessionControl.Kind.DONE -> "Done"
+                SessionControl.Kind.FAILED -> "Failed"
+                SessionControl.Kind.STOPPED -> "Stopped"
+                SessionControl.Kind.RUNNING -> "Done"
+            },
+            detail = message,
             steps = plans, actions = totalActions, running = false,
             planMedianMs = median(planTimes), stepMedianMs = median(stepTimes),
-            thinkingSinceMs = -1)
+            phaseText = "")
+    }
+
+    /** End the session with the outcome on every visible surface. */
+    private fun finish(message: String, failed: Boolean) {
+        terminate(
+            if (failed) SessionControl.Kind.FAILED else SessionControl.Kind.DONE,
+            message)
         owner.localStage(if (failed) "Failed" else "Done")
         owner.end(message)
     }
+
+    private fun stoppedDetail(): String =
+        "Session stopped · steps=$plans actions=$totalActions"
 
     private fun median(values: List<Long>): Long =
         if (values.isEmpty()) -1 else values.sorted()[values.size / 2]
@@ -110,17 +147,61 @@ internal class LocalSession(
         }
     }
 
+    /**
+     * THE stop path (fix3) — every entry point (status-area button,
+     * overlay chip, notification) converges on the service's end(),
+     * which calls this. It does not merely dismiss UI:
+     * 1. [control] flips inactive, so the loop's checkpoints refuse
+     *    any further action — including one from a plan already
+     *    generated (the post-plan checkpoint reads the same state);
+     * 2. an in-flight generation is abandoned (its result is dropped
+     *    by the planner, and [PlannerProgress.invalidate] stops its
+     *    orphaned events from writing into any later session);
+     * 3. the terminal "Stopped" state, with the step summary, is
+     *    written SYNCHRONOUSLY here — before the owner tears down a
+     *    single view, so the proof of ending exists first and the UI
+     *    disappearing is the last thing that happens.
+     */
     fun stop() {
-        stopped = true
+        control.stop()
+        (planner as? CancellablePlanner)?.abandon()
+        PlannerProgress.invalidate()
+        terminate(SessionControl.Kind.STOPPED, stoppedDetail())
         scope.cancel()
     }
 
-    private val alive get() = !stopped && SkydiveForeground.active === owner
+    private val alive get() = control.isActive && SkydiveForeground.active === owner
 
     private suspend fun run() {
         val sessionStart = SystemClock.elapsedRealtime()
+        sessionStartMs = sessionStart
         lastProgressMs = sessionStart
         LocalStatus.reset()
+        // fix3: the planner phase ticker. While a phase is active
+        // (model loading, prefill, decode) its label owns the status
+        // screen's phase line and the overlay pill, refreshed on the
+        // phase's own clock; between phases the loop's stage() calls
+        // own the pill again.
+        val phaseTicker = scope.launch {
+            var lastLabel = ""
+            while (true) {
+                delay(PHASE_TICK_MS)
+                val label = PlannerProgress.label()
+                if (label.isNotEmpty()) {
+                    LocalStatus.update(phaseText = label)
+                    owner.localStage(label)
+                } else if (lastLabel.isNotEmpty()) {
+                    LocalStatus.update(phaseText = "")
+                }
+                lastLabel = label
+            }
+        }
+        // fix3: warm the planner model NOW, at session start, under
+        // its own LOADING phase — never lazily inside the first plan
+        // call, where its seconds sat invisible under "Thinking".
+        (planner as? SessionWarmup)?.let { warm ->
+            scope.launch(Dispatchers.Default) { runCatching { warm.preload() } }
+        }
         // The active planner, in the header from the first second: a
         // session must never run a different brain than the screen
         // says it is running (fix2, Root Cause A).
@@ -129,9 +210,9 @@ internal class LocalSession(
         owner.connected(false)
         var lastResult = "none"
         var emptyPlans = 0
+        try {
         while (alive) {
             if (plans >= MAX_PLANS || totalActions >= MAX_ACTIONS) {
-                logSummary(sessionStart)
                 finish("Local task stopped: budget reached", failed = true)
                 return
             }
@@ -139,7 +220,6 @@ internal class LocalSession(
             // idle timeout — 90 s without a single successful step ends
             // the session instead of looping forever.
             if (SystemClock.elapsedRealtime() - lastProgressMs > IDLE_TIMEOUT_MS) {
-                logSummary(sessionStart)
                 finish("Local task stopped: no progress for 90 seconds", failed = true)
                 return
             }
@@ -162,7 +242,6 @@ internal class LocalSession(
                 // No controllable window (lock screen, system dialog, …).
                 // The rails say hands off; wait briefly, then give up.
                 if (++emptyPlans > NO_WINDOW_LIMIT) {
-                    logSummary(sessionStart)
                     finish("Local task stopped: no controllable window", failed = true)
                     return
                 }
@@ -188,12 +267,10 @@ internal class LocalSession(
                     logi("local command result=$outcome " +
                         "step_total=${SystemClock.elapsedRealtime() - stepStart}ms")
                     if (outcome == "ok") {
-                        logSummary(sessionStart)
                         finish(resolution.plan.say.ifBlank { "Done" }, failed = false)
                         return
                     }
                     if (outcome == "type_failed") {
-                        logSummary(sessionStart)
                         finish("Typing failed: ${typeFailure ?: "unknown reason"}", failed = true)
                         return
                     }
@@ -222,45 +299,48 @@ internal class LocalSession(
             val serializeMs = SystemClock.elapsedRealtime() - stepStart
             val planStart = SystemClock.elapsedRealtime()
             stage("Thinking", plannerLabel)
-            // fix2: Thinking must visibly MOVE. A ticker publishes the
-            // elapsed seconds and tokens generated so far to both the
-            // status screen and the overlay while generation runs.
-            LocalStatus.update(thinkingSinceMs = planStart, thinkingTokens = 0)
-            val ticker = scope.launch {
-                while (true) {
-                    delay(THINK_TICK_MS)
-                    val elapsedS = (SystemClock.elapsedRealtime() - planStart) / 1000
-                    LocalStatus.update(thinkingTokens = PlannerProgress.tokens)
-                    owner.localStage("Thinking · ${elapsedS}s · " +
-                        "${PlannerProgress.tokens} tokens")
-                }
-            }
             // Planners may block (Phase 2 runs a model); never on Main.
             // Hard per-step timeout: a generation that produces no plan
-            // inside the bound ends the session loudly instead of
-            // sitting on "Thinking" forever. Cancellation is
-            // cooperative — the orphaned native generation finishes in
-            // the background and its plan is dropped with the session.
-            val plan = try {
-                withTimeoutOrNull(PLAN_TIMEOUT_MS) {
-                    withContext(Dispatchers.Default) { planner.plan(task, obs) }
-                }
-            } finally {
-                ticker.cancel()
-                LocalStatus.update(thinkingSinceMs = -1, thinkingTokens = 0)
+            // inside the bound ends the session loudly, with the
+            // message naming the PHASE that ate the budget (fix3).
+            // Live progress rides the session phase ticker above.
+            val statsBefore = PlannerProgress.lastStats
+            val plan = withTimeoutOrNull(PLAN_TIMEOUT_MS) {
+                withContext(Dispatchers.Default) { planner.plan(task, obs) }
             }
             if (plan == null) {
-                logSummary(sessionStart)
-                finish("Planning timed out after ${PLAN_TIMEOUT_MS / 1000}s — " +
-                    "$plannerLabel produced no plan", failed = true)
+                if (control.stopped) {
+                    terminate(SessionControl.Kind.STOPPED, stoppedDetail())
+                    return
+                }
+                finish(PlannerProgress.timeoutMessage(PLAN_TIMEOUT_MS, plannerLabel),
+                    failed = true)
+                return
+            }
+            // fix3 CHECKPOINT (the emergency-brake guarantee): a stop
+            // that landed while the planner was generating kills the
+            // plan HERE — after generation, before any bookkeeping
+            // that could lead to a dispatch. The plan is dropped,
+            // never executed, however it arrived.
+            if (!control.isActive) {
+                terminate(SessionControl.Kind.STOPPED, stoppedDetail())
                 return
             }
             val planMs = SystemClock.elapsedRealtime() - planStart
             planTimes += planMs
             plans++
             LocalStatus.update(lastPlanMs = planMs, planMedianMs = median(planTimes))
+            val freshStats = PlannerProgress.lastStats
+                ?.takeIf { it !== statsBefore }
+            if (freshStats != null) {
+                prefillTimes += freshStats.prefillMs
+                ttftTimes += freshStats.ttftMs
+            }
             logi("local step obs=${obs.obsId} gen=${obs.windowGen} app=${obs.app} " +
                 "nodes=${obs.nodes.size} truncated=${obs.truncated} serialize=${serializeMs}ms plan=${planMs}ms " +
+                (if (freshStats != null) "prefill=${freshStats.prefillMs}ms ttft=${freshStats.ttftMs}ms " +
+                    "prompt_tokens=${freshStats.promptTotalTokens} cached=${freshStats.cachedTokens} " +
+                    "decode_tps=${freshStats.decodeTps} " else "") +
                 "plan_id=${plan.planId} actions=${plan.actions.size} done=${plan.done} say='${plan.say}'")
             if (plan.say.isNotBlank()) stage("Thinking", plan.say)
             if (plan.forObs != obs.obsId) {
@@ -271,7 +351,6 @@ internal class LocalSession(
             if (plan.failed) {
                 // A planner reporting failure (fix2) ends the session
                 // AS a failure — never as a quiet "Done".
-                logSummary(sessionStart)
                 finish(plan.say.ifBlank { "Planner failed" }, failed = true)
                 return
             }
@@ -296,13 +375,11 @@ internal class LocalSession(
                 if (plan.done) {
                     logi("local session complete in ${SystemClock.elapsedRealtime() - sessionStart}ms " +
                         "plans=$plans actions=$totalActions")
-                    logSummary(sessionStart)
                     finish(plan.say.ifBlank { "Local task done" }, failed = false)
                     return
                 }
                 // Planner is waiting for the world to settle; don't spin.
                 if (++emptyPlans > EMPTY_PLAN_LIMIT) {
-                    logSummary(sessionStart)
                     finish("Local task stopped: no progress", failed = true)
                     return
                 }
@@ -319,17 +396,29 @@ internal class LocalSession(
             logi("local step result=$outcome step_total=${stepTotal}ms")
             if (outcome == "type_failed") {
                 // Loud, with the reasons — never a silent retry loop.
-                logSummary(sessionStart)
                 finish("Typing failed: ${typeFailure ?: "unknown reason"}", failed = true)
                 return
             }
             if (plan.done) {
                 logi("local session complete in ${SystemClock.elapsedRealtime() - sessionStart}ms " +
                     "plans=$plans actions=$totalActions outcome=$outcome")
-                logSummary(sessionStart)
                 if (outcome == "ok") finish(plan.say.ifBlank { "Local task done" }, failed = false)
                 else finish("Local task stopped: final step $outcome", failed = true)
                 return
+            }
+        }
+        } catch (ce: CancellationException) {
+            // A stop (or owner teardown) cancelled the loop while it
+            // was suspended — mid-generation, mid-wait, mid-dispatch.
+            // The finally below writes the terminal state: a session
+            // NEVER exits silently (fix3, the "Stop doesn't stop"
+            // failure — the loop died and every surface kept calling
+            // it alive because nothing published its death).
+        } finally {
+            phaseTicker.cancel()
+            if (!control.isTerminal) {
+                if (control.stopped) terminate(SessionControl.Kind.STOPPED, stoppedDetail())
+                else terminate(SessionControl.Kind.FAILED, "Session ended unexpectedly")
             }
         }
     }
@@ -380,7 +469,8 @@ internal class LocalSession(
             "vision_rate=${if (plans > 0) visionConsults * 100 / plans else 0}% " +
             "total_ms=${SystemClock.elapsedRealtime() - sessionStart} plans=$plans " +
             "actions=$totalActions plan_median_ms=${median(planTimes)} " +
-            "step_median_ms=${median(stepTimes)}")
+            "step_median_ms=${median(stepTimes)} " +
+            "prefill_median_ms=${median(prefillTimes)} ttft_median_ms=${median(ttftTimes)}")
     }
 
     /** Execute one plan against the observation it was planned from. */
@@ -601,6 +691,7 @@ internal class LocalSession(
         private const val STABLE_POLL_MS = 50L
         /** Hard per-step planning bound (fix2): 60 s for one plan. */
         private const val PLAN_TIMEOUT_MS = 60_000L
-        private const val THINK_TICK_MS = 500L
+        /** fix3: how often the planner phase label is refreshed. */
+        private const val PHASE_TICK_MS = 300L
     }
 }

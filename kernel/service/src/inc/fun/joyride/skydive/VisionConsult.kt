@@ -109,6 +109,10 @@ internal class LlamaVisionConsult(
     private fun ensureLoaded(): Model =
         LlamaModelSlot.acquire("vision:${spec.id}") {
             val start = SystemClock.elapsedRealtime()
+            // fix3: same thread policy as the planner — the device's
+            // performance-core count, not a hard-coded guess. (Image
+            // prefill is the vision path's expensive stage.)
+            val threadCount = ThreadPolicy.deviceThreadCount()
             val loaded = runBlocking {
                 LlamaBro.create(appContext).loadModel(
                     ModelSource.file(modelFile.absolutePath) {
@@ -116,11 +120,11 @@ internal class LlamaVisionConsult(
                     },
                 ) {
                     contextSize = ContextSize.Fixed(CONTEXT_TOKENS)
-                    threads = THREADS
+                    threads = threadCount
                 }
             }
             Log.i(TAG, "vision load model=${spec.id} ms=${SystemClock.elapsedRealtime() - start} " +
-                "supportsVision=${loaded.info.supportsVision}")
+                "threads=$threadCount supportsVision=${loaded.info.supportsVision}")
             loaded
         }
 
@@ -153,7 +157,6 @@ internal class LlamaVisionConsult(
     companion object {
         private const val TAG = "Joyride"
         private const val CONTEXT_TOKENS = 8192
-        private const val THREADS = 4
 
         const val SYSTEM_PROMPT = """You are the vision fallback for a phone-control agent. You get one screenshot of the phone screen. Reply with ONE JSON object only: {"found":true,"x":500,"y":500,"label":"..."} giving the CENTER of the requested target in relative coordinates (x: 0=left edge, 1000=right edge; y: 0=top edge, 1000=bottom edge), or {"found":false} when the target is not visible. Never guess a location for something you cannot see."""
 

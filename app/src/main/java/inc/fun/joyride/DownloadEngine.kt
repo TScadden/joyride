@@ -4,9 +4,12 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -122,26 +125,90 @@ object DownloadEngine {
         }
     }
 
-    /** SHA-256 of [file] as lowercase hex, with progress in bytes. */
-    fun sha256(file: File, onProgress: (done: Long, total: Long) -> Unit): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val total = file.length()
-        var done = 0L
-        var lastReport = 0L
-        FileInputStream(file).use { input ->
-            val buffer = ByteArray(1 shl 16)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                digest.update(buffer, 0, read)
-                done += read
-                if (done - lastReport >= REPORT_EVERY * 4) {
-                    lastReport = done
-                    onProgress(done, total)
+    /**
+     * Thrown when verification makes no byte progress for the stall
+     * window (fix3). The file being verified is complete on disk —
+     * callers surface this with a Retry that re-verifies it in place,
+     * never a re-download.
+     */
+    class VerifyStalledException(message: String) : IOException(message)
+
+    private const val VERIFY_STALL_TIMEOUT_MS = 20_000L
+    private const val VERIFY_REPORT_EVERY = 1_048_576L
+    private const val WATCH_POLL_MS = 100L
+
+    /**
+     * SHA-256 of [file] as lowercase hex — streaming only, with live
+     * bytes-hashed progress and a stall watchdog.
+     *
+     * fix3 (field report Dec 18, 2026): the verify stage sat at
+     * "310 MB of 310 MB" for 4+ minutes. The hash itself is a
+     * seconds-long job; the freeze was the EXTRACTION pass behind it
+     * reporting nothing until its first kept file landed (fixed in
+     * VoiceStore), but verify also had no watchdog and a coarse 4 MB
+     * progress cadence, so a genuine hash stall would have looked
+     * exactly the same. Now: hashing runs on a worker thread while
+     * this thread watches the byte counter — progress is reported
+     * every 1 MB, and 20 s without a single hashed byte closes the
+     * stream and fails the stage loudly with [VerifyStalledException].
+     */
+    fun sha256(file: File, onProgress: (done: Long, total: Long) -> Unit): String =
+        sha256({ FileInputStream(file) }, file.length(), VERIFY_STALL_TIMEOUT_MS, onProgress)
+
+    internal fun sha256(
+        openStream: () -> InputStream,
+        total: Long,
+        stallTimeoutMs: Long,
+        onProgress: (done: Long, total: Long) -> Unit,
+    ): String {
+        val done = AtomicLong(0)
+        val lastProgressAt = AtomicLong(System.nanoTime())
+        val streamRef = AtomicReference<InputStream?>(null)
+        val result = AtomicReference<String?>(null)
+        val failure = AtomicReference<Exception?>(null)
+        val worker = Thread({
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                openStream().use { input ->
+                    streamRef.set(input)
+                    val buffer = ByteArray(1 shl 16)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        digest.update(buffer, 0, read)
+                        done.addAndGet(read.toLong())
+                        lastProgressAt.set(System.nanoTime())
+                    }
                 }
+                result.set(digest.digest().joinToString("") { "%02x".format(it) })
+            } catch (e: Exception) {
+                failure.set(e)
             }
+        }, "rusty-verify")
+        worker.isDaemon = true
+        worker.start()
+        var lastReport = 0L
+        while (worker.isAlive) {
+            val now = done.get()
+            if (now - lastReport >= VERIFY_REPORT_EVERY) {
+                lastReport = now
+                onProgress(now, total)
+            }
+            if (System.nanoTime() - lastProgressAt.get() >
+                stallTimeoutMs * 1_000_000L) {
+                // No byte hashed for the whole window: unstick the
+                // worker by closing its stream, then fail the stage.
+                runCatching { streamRef.get()?.close() }
+                worker.join(2_000)
+                throw VerifyStalledException(
+                    "Verification stalled: no bytes hashed for " +
+                        "${stallTimeoutMs / 1000}s (at ${done.get()} of $total bytes)")
+            }
+            Thread.sleep(WATCH_POLL_MS)
         }
-        onProgress(done, total)
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        worker.join()
+        failure.get()?.let { throw it }
+        onProgress(done.get(), total)
+        return result.get() ?: throw IOException("Verification ended without a result")
     }
 }
