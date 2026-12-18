@@ -1,0 +1,20 @@
+<!-- Rusty's mark (Phase 5 rebrand): concentric listening rings around a
+     dot — an original, programmatically drawn vector. No upstream assets.
+     Rust tones on purpose; the monochrome slot reuses it for themed icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path
+        android:pathData="M54,22 m-32,0 a32,32 0 1,0 64,0 a32,32 0 1,0 -64,0"
+        android:strokeWidth="6"
+        android:strokeColor="#E07856"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M54,35 m-19,0 a19,19 0 1,0 38,0 a19,19 0 1,0 -38,0"
+        android:strokeWidth="6"
+        android:strokeColor="#F2A488"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M54,47 m-7,0 a7,7 0 1,0 14,0 a7,7 0 1,0 -14,0"
+        android:fillColor="#FFC9A8" />
+</vector>

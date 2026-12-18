@@ -63,6 +63,8 @@ class LocalActivity : Activity() {
     private lateinit var modelStatus: TextView
     private lateinit var downloadButton: Button
     private lateinit var downloadProgress: ProgressBar
+    private lateinit var assistantStatus: TextView
+    private lateinit var assistantButton: Button
     private lateinit var visionStatus: TextView
     private lateinit var voiceStatus: TextView
     private lateinit var wakeButton: Button
@@ -208,6 +210,15 @@ class LocalActivity : Activity() {
             setOnClickListener { downloadVision() }
         }, topDp = 6)
 
+        // --- Default assistant (Phase 5): ROLE_ASSISTANT flow. ---
+        root.spaced(sectionHeader("Default assistant"), topDp = 20)
+        assistantStatus = TextView(this).apply { textSize = 13f }
+        root.spaced(assistantStatus, topDp = 4)
+        assistantButton = Button(this).apply {
+            setOnClickListener { requestAssistantRole() }
+        }
+        root.spaced(assistantButton, topDp = 6, height = dp(48))
+
         // --- Benchmarks behind one expander (fix1). ---
         val benchmarkBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -249,6 +260,7 @@ class LocalActivity : Activity() {
         refreshModelUi()
         refreshVoiceUi()
         refreshVisionUi()
+        refreshAssistantUi()
         renderStatus()
     }
 
@@ -258,6 +270,7 @@ class LocalActivity : Activity() {
         renderStatus()
         refreshVoiceUi()
         refreshVisionUi()
+        refreshAssistantUi()
     }
 
     override fun onPause() {
@@ -329,6 +342,47 @@ class LocalActivity : Activity() {
                 refreshModelUi()
             }
         }
+    }
+
+    // --- Default assistant (Phase 5) ----------------------------------------
+
+    private fun refreshAssistantUi() {
+        if (!::assistantStatus.isInitialized) return
+        val roles = getSystemService(android.app.role.RoleManager::class.java)
+        when {
+            roles == null || !roles.isRoleAvailable(android.app.role.RoleManager.ROLE_ASSISTANT) -> {
+                assistantStatus.text = "This Android build does not offer the assistant " +
+                    "role to apps. The button opens the voice input settings instead."
+                assistantButton.text = "Open voice input settings"
+            }
+            roles.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT) -> {
+                assistantStatus.text = "Rusty is your default assistant. Long-press Home " +
+                    "(or use your assistant gesture) and Rusty's panel opens on the " +
+                    "current screen."
+                assistantButton.text = "Default assistant: Rusty ✓"
+            }
+            else -> {
+                assistantStatus.text = "Make Rusty the default assistant and the " +
+                    "long-press Home gesture opens Rusty instead of Gemini."
+                assistantButton.text = "Set Rusty as the default assistant"
+            }
+        }
+    }
+
+    private fun requestAssistantRole() {
+        val roles = getSystemService(android.app.role.RoleManager::class.java)
+        if (roles == null || !roles.isRoleAvailable(android.app.role.RoleManager.ROLE_ASSISTANT)) {
+            startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+            return
+        }
+        if (roles.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT)) {
+            startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+            return
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(
+            roles.createRequestRoleIntent(android.app.role.RoleManager.ROLE_ASSISTANT),
+            ASSIST_ROLE)
     }
 
     // --- Vision fallback (Phase 3) ------------------------------------------
@@ -507,7 +561,7 @@ class LocalActivity : Activity() {
             return
         }
         if (SkydiveWindows.instance == null) {
-            Toast.makeText(this, "Enable Joyride Controls in Accessibility first.",
+            Toast.makeText(this, "Enable Rusty Controls in Accessibility first.",
                 Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             return
@@ -534,6 +588,14 @@ class LocalActivity : Activity() {
 
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
         super.onActivityResult(code, result, data)
+        if (code == ASSIST_ROLE) {
+            refreshAssistantUi()
+            if (result == RESULT_OK) {
+                Toast.makeText(this, "Rusty is now your default assistant.",
+                    Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         if (code != SCREEN) return
         if (result != RESULT_OK || data == null) {
             Toast.makeText(this, "Screen sharing was not allowed.", Toast.LENGTH_SHORT).show()
@@ -553,5 +615,6 @@ class LocalActivity : Activity() {
         private const val SCREEN = 3
         private const val MIC = 4
         private const val MIC_ONESHOT = 5
+        private const val ASSIST_ROLE = 6
     }
 }

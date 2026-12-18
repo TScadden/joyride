@@ -10,7 +10,6 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.*
 import android.view.inputmethod.EditorInfo
-import inc.`fun`.joyride.MainActivity
 import inc.`fun`.joyride.StartWidget
 
 class SkydiveWindows : AccessibilityService() {
@@ -20,16 +19,18 @@ class SkydiveWindows : AccessibilityService() {
     }
     override fun onServiceConnected() {
         instance = this
-        // Restore Joy if Android killed the previous process before the session could end.
+        // Restore state if Android killed the previous process before the session could end.
         StartWidget.refresh(this)
-        MainActivity.update()
+        // (Phase 5: the cloud activity that consumed this hook is gone;
+        // local state lives in LocalStatus now.)
     }
     override fun onUnbind(intent: Intent): Boolean {
         dismissEndAlert()
         binding = null
         instance = null
         SkydiveForeground.active?.end()
-        MainActivity.update()
+        // (Phase 5: the cloud activity that consumed this hook is gone;
+        // local state lives in LocalStatus now.)
         return super.onUnbind(intent)
     }
     override fun onInterrupt() { SkydiveForeground.active?.end() }

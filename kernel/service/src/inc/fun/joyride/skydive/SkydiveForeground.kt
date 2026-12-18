@@ -12,13 +12,23 @@ import android.os.*
 import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
-import inc.`fun`.joyride.MainActivity
 import inc.`fun`.joyride.R
 import inc.`fun`.joyride.StartWidget
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
+/**
+ * The local session service. Phase 5 removed the cloud session wholesale
+ * (peer, signaling, video, QuickJS kernel, ChatGPT sign-in): this service
+ * now exists only to host [LocalSession] with the overlay/gesture
+ * machinery the local loop dispatches through. Three entrances, all
+ * local: `local_task` (typed, from the app screen, with the projection
+ * grant that legitimizes the media-projection foreground type),
+ * `voice_task` (Phase 4 voice service) and `assist_task` (Phase 5
+ * assistant session) — the latter two run projection-free under the
+ * microphone type, because the local loop never captures frames.
+ */
 class SkydiveForeground : android.app.Service() {
     companion object {
         private val current = MutableStateFlow<SkydiveForeground?>(null)
@@ -28,26 +38,17 @@ class SkydiveForeground : android.app.Service() {
     private val main = Handler(Looper.getMainLooper())
     private val timing by lazy { JSONObject(assets.open("skydive/timing.json").bufferedReader()
         .use { it.readText() }) }
-    private val transport get() = timing.getJSONObject("transport")
-    val handshake get() = transport.getInt("skydiveHandshakeMs")
-    private val deadline = Runnable { end("Connection timed out") }
     private val start = SystemClock.elapsedRealtime()
     private lateinit var ax: SkydiveWindows
     private lateinit var screen: Rect
     private var controls: SkydiveOverlays? = null
     private var gesture: SkydiveGesture? = null
-    private var peer: SkydivePeer? = null
     private var local: LocalSession? = null
     private var localProjection: MediaProjection? = null
     private var target: SkydiveWindows.Target? = null
     private var serial = 0L
     private var w = 0
     private var h = 0
-    private var count = 0
-    // Use the encoder clock. Main-thread delivery can batch several callbacks.
-    private var secondStart = 0L
-    private var inSecond = 0
-    private var peak = 0
     @Volatile var generation = -1L
         private set
     private val locked = object : BroadcastReceiver() {
@@ -58,18 +59,16 @@ class SkydiveForeground : android.app.Service() {
         if (intent?.action == "stop") { end(); stopSelf(); return START_NOT_STICKY }
         if (active != null) return START_NOT_STICKY
         val projection = intent?.getParcelableExtra("projection", Intent::class.java)
-        val task = intent?.getStringExtra("task")
         val localTask = intent?.getStringExtra("local_task")
-        // Phase 4: a voice task arrives from RustyVoiceService with no
-        // projection grant — the local loop never captures frames, so it
-        // runs under the microphone foreground type alone.
         val voiceTask = intent?.getStringExtra("voice_task")
+        val assistTask = intent?.getStringExtra("assist_task")
         val localPlanner = intent?.getStringExtra("planner") ?: "stub"
         val localModel = intent?.getStringExtra("model")
         val localBenchmark = intent?.getIntExtra("benchmark", 0) ?: 0
+        val localText = localTask ?: voiceTask ?: assistTask
         val access = SkydiveWindows.instance
-        if (access == null ||
-            (voiceTask == null && (projection == null || (task == null && localTask == null)))) {
+        if (access == null || localText == null ||
+            (localTask != null && projection == null)) {
             stopSelf(); return START_NOT_STICKY
         }
         ax = access
@@ -78,14 +77,12 @@ class SkydiveForeground : android.app.Service() {
         manager.createNotificationChannel(NotificationChannel("session", getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
         val note = Notification.Builder(this, "session").setSmallIcon(R.drawable.notification_cursor)
-            .setContentTitle(getString(R.string.session_active)).setContentText("Tap to stop sharing and control")
+            .setContentTitle(getString(R.string.session_active)).setContentText("Tap to stop Rusty")
             .setContentIntent(stop).setOngoing(true).build()
-        val audio = if (localTask == null && task.isNullOrEmpty())
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-        if (voiceTask != null && projection == null) {
+        if (projection == null) {
             startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         } else {
-            startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or audio)
+            startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         }
         current.value = this
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
@@ -93,32 +90,23 @@ class SkydiveForeground : android.app.Service() {
             screen = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
             controls = SkydiveOverlays(ax, timing.getJSONObject("overlay").getLong("announcementMs"))
             gesture = SkydiveGesture(ax, screen, controls!!, timing.getJSONObject("input").getLong("skydiveHoldMs"))
-            MainActivity.update(getString(R.string.connecting))
             StartWidget.refresh(this)
-            // A voice task addresses the screen the user is looking at;
-            // sending them Home first would break commands like
-            // "scroll down". Typed local tasks keep the Home start.
-            if (voiceTask == null) {
+            // Voice and assistant tasks address the screen the user is
+            // looking at; sending them Home first would break commands
+            // like "scroll down". Typed local tasks keep the Home start.
+            if (voiceTask == null && assistTask == null) {
                 check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
             }
-            val localText = localTask ?: voiceTask
-            if (localText != null) startLocal(localText, projection, localPlanner, localModel, localBenchmark) else {
-                peer = SkydivePeer(this, task!!, projection!!, captureSize()).also { it.start() }
-                main.postDelayed(deadline, handshake.toLong())
-                main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
-                    transport.getLong("skydiveCallMs"))
-            }
-        } catch (_: Exception) { end("Could not start screen sharing. Check app control and try again.") }
+            startLocal(localText, projection, localPlanner, localModel, localBenchmark)
+        } catch (_: Exception) { end("Could not start. Check app control and try again.") }
         return START_NOT_STICKY
     }
 
     fun connected(voice: Boolean) {
         if (active !== this) return
-        main.removeCallbacks(deadline)
         controls?.connected(voice)
-        MainActivity.update(getString(if (voice) R.string.listening else R.string.working))
         observe()
-        Log.i("Joyride", "Connected in ${SystemClock.elapsedRealtime()-start} ms")
+        Log.i("Joyride", "Session connected in ${SystemClock.elapsedRealtime()-start} ms")
     }
 
     /** Local loop stage line for the session overlay (fix1). */
@@ -128,12 +116,11 @@ class SkydiveForeground : android.app.Service() {
     }
 
     /**
-     * Local mode (Phase 1): no peer, no signaling, no ChatGPT sign-in, and
-     * none of the cloud session timers. The projection grant is still
-     * consumed so the media-projection foreground type stays legitimate,
+     * Start the local loop. The projection grant, when present, is still
+     * consumed so the media-projection foreground type stays legitimate
      * and the user revoking it still ends the session; no frame is ever
-     * captured from it. The local loop drives the same dispatch() path the
-     * peer used, with picture coordinates equal to screen pixels.
+     * captured from it. The loop drives the same dispatch() path, with
+     * picture coordinates equal to screen pixels.
      */
     private fun startLocal(
         task: String,
@@ -153,7 +140,7 @@ class SkydiveForeground : android.app.Service() {
         armLocalDisplay()
         if (benchmarkId > 0) Log.i("Joyride", "local benchmark task #$benchmarkId")
         local = LocalSession(this, ax, task, buildPlanner(plannerKind, modelId),
-            buildVision()).also { it.start() }
+            buildVision(), seed = AssistSeed.take()).also { it.start() }
     }
 
     /**
@@ -200,8 +187,6 @@ class SkydiveForeground : android.app.Service() {
         }
     }
 
-    private fun captureSize() = SkydiveVideo.captureSize(screen.width(), screen.height())
-
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (::screen.isInitialized) observe()
@@ -219,7 +204,6 @@ class SkydiveForeground : android.app.Service() {
             screen.set(bounds)
             w = 0
             h = 0
-            peer?.resize(captureSize())
             if (local != null) armLocalDisplay()
         }
         controls?.targetChanged(next != null)
@@ -230,26 +214,6 @@ class SkydiveForeground : android.app.Service() {
     fun interruptInput() {
         generation = if (target == null) -1L else ++serial
         gesture?.cancel()
-        peer?.interrupt()
-    }
-
-    fun frame(epoch: Long, stamp: Long, width: Int, height: Int): Boolean {
-        if (active !== this || epoch != generation || epoch < 0) return false
-        // The encoder can still have a picture from the previous orientation queued.
-        if ((width > height) != (screen.width() > screen.height())) return false
-        if (w != 0 && (w != width || h != height)) {
-            end("Video resolution changed")
-            return false
-        }
-        w = width
-        h = height
-        if (stamp - secondStart >= 1000) {
-            secondStart = stamp
-            inSecond = 0
-        }
-        peak = maxOf(peak, ++inSecond)
-        if (++count == 1) Log.i("Joyride", "First picture ${w}x$h in ${SystemClock.elapsedRealtime()-start} ms")
-        return true
     }
 
     fun dispatch(method: String, p: JSONObject, done: (Boolean) -> Unit) {
@@ -284,43 +248,24 @@ class SkydiveForeground : android.app.Service() {
         } catch (_: Exception) { done(false) }
     }
 
-    fun end(reason: String? = null, timedOut: Boolean = false, accessDenied: Boolean = false) {
+    fun end(reason: String? = null) {
         if (active !== this) return
         current.value = null
         ax.clearBinding()
         generation = -1
         main.removeCallbacksAndMessages(null)
         gesture?.cancel()
-        unregisterReceiver(locked)
+        runCatching { unregisterReceiver(locked) }
         local?.stop()
         local = null
         localProjection?.stop()
         localProjection = null
-        peer?.close()
-        val pillShown = try {
-            timedOut && reason != null && controls?.showEndPill(reason) == true
-        } catch (e: RuntimeException) {
-            Log.w("Joyride", "Could not show timeout message", e)
-            false
-        }
-        if (!pillShown) controls?.close()
+        controls?.close()
         StartWidget.refresh(this)
-        if (reason == null && count > 0) StartWidget.sessionCompleted(this)
-        if (accessDenied) {
-            MainActivity.skydiveDenied()
-            // We sent the user home for startup. Don't interrupt another app
-            // if they moved on while waiting for the server.
-            runCatching {
-                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                val launcher = packageManager.resolveActivity(home, 0)?.activityInfo?.packageName
-                if (launcher != null && ax.target()?.app == launcher) {
-                    ax.startActivity(Intent(ax, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                }
-            }.onFailure { Log.w("Joyride", "Could not return to Joyride") }
-        } else MainActivity.update(reason.orEmpty())
+        if (reason == null) StartWidget.sessionCompleted(this)
         val message = reason ?: "Session ended"
-        if (reason != null && !pillShown && !accessDenied) Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
-        Log.i("Joyride", "$message · $count usable frames · peak $peak in one second")
+        if (reason != null) Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
+        Log.i("Joyride", message)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

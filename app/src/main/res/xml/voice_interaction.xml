@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Phase 5: what makes Rusty holdable as the default assistant.
+     No hotwordDetectionService attribute: HotwordDetectionService is a
+     system API a sideloaded app cannot implement (SCOPE decision log). -->
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="inc.fun.joyride.RustyVoiceInteractionSessionService"
+    android:recognitionService="inc.fun.joyride.RustyRecognitionService"
+    android:supportsAssist="true"
+    android:supportsLaunchVoiceAssistFromKeyguard="true"
+    android:supportsLocalInteraction="true" />

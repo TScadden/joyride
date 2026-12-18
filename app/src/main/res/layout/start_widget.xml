@@ -9,6 +9,6 @@
         android:layout_width="wrap_content" android:layout_height="wrap_content"
         android:layout_gravity="center" android:adjustViewBounds="true"
         android:maxWidth="64dp" android:maxHeight="64dp"
-        android:src="@drawable/cursor"
+        android:src="@drawable/ic_rusty_mark"
         android:importantForAccessibility="no" />
 </FrameLayout>

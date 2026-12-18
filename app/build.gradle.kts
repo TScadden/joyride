@@ -9,7 +9,7 @@ android {
         applicationId = "inc.fun.joyride"
         minSdk = 33
         targetSdk = 37
-        versionCode = 27
+        versionCode = 28
         versionName = "0.1.22"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -50,6 +50,10 @@ android {
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (releaseStore != null) signingConfig = signingConfigs.getByName("prototype")
+            // Rusty's own release identity wins when CI provides it.
+            if (System.getenv("RUSTY_KEYSTORE_PATH") != null) {
+                signingConfig = signingConfigs.getByName("rusty")
+            }
         }
         debug {
             applicationIdSuffix = ".debug"
@@ -61,9 +65,9 @@ android {
 dependencies {
     implementation("androidx.activity:activity:1.13.0")
     implementation("androidx.browser:browser:1.10.0")
-    implementation("io.github.dokar3:quickjs-kt-android:1.0.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-    implementation("io.github.webrtc-sdk:android:150.7871.10")
+    // Phase 5 removed the cloud stack wholesale (peer, signaling, video,
+    // QuickJS kernel): the quickjs and webrtc dependencies went with it.
     // Phase 2 on-device planner: llama.cpp behind a Kotlin API, core engine
     // module ONLY (Apache-2.0). The llamabro-server module (HTTP over Wi-Fi)
     // is deliberately excluded — the brain is phone-only and the planner

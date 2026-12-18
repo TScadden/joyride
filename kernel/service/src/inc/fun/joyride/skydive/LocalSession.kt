@@ -40,6 +40,7 @@ internal class LocalSession(
     private val task: String,
     private val planner: LocalPlanner = StubPlanner(),
     private val vision: VisionConsult? = null,
+    private val seed: Observation? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     @Volatile private var stopped = false
@@ -53,6 +54,8 @@ internal class LocalSession(
     private var handledBy = "planner"
     private var visionConsults = 0
     private var visionTapJustLanded = false
+    private var seedPending = seed != null
+    private var lastProgressMs = 0L
 
     fun start() {
         scope.launch { run() }
@@ -107,8 +110,9 @@ internal class LocalSession(
 
     private suspend fun run() {
         val sessionStart = SystemClock.elapsedRealtime()
+        lastProgressMs = sessionStart
         LocalStatus.reset()
-        logi("local session start task='$task'")
+        logi("local session start task='$task' seed=${seed != null}")
         owner.connected(false)
         var lastResult = "none"
         var emptyPlans = 0
@@ -118,10 +122,29 @@ internal class LocalSession(
                 finish("Local task stopped: budget reached", failed = true)
                 return
             }
+            // Session policy (SCOPE §6.4): no wall-clock cap, but an
+            // idle timeout — 90 s without a single successful step ends
+            // the session instead of looping forever.
+            if (SystemClock.elapsedRealtime() - lastProgressMs > IDLE_TIMEOUT_MS) {
+                logSummary(sessionStart)
+                finish("Local task stopped: no progress for 90 seconds", failed = true)
+                return
+            }
             val stepStart = SystemClock.elapsedRealtime()
             stage("Reading screen")
             owner.observe()
-            val obs = LocalCapture.capture(ax, owner, ++obsCounter, lastResult)
+            // Phase 5: an assistant-invoked session may open on the
+            // AssistStructure seed instead of a fresh capture. It is
+            // re-stamped with the live window generation; the first
+            // verify diff catches any drift, as with any observation.
+            val obs = if (seedPending) {
+                seedPending = false
+                seed?.copy(obsId = ++obsCounter, windowGen = owner.generation,
+                    lastResult = lastResult)
+                    ?: LocalCapture.capture(ax, owner, obsCounter, lastResult)
+            } else {
+                LocalCapture.capture(ax, owner, ++obsCounter, lastResult)
+            }
             if (obs == null) {
                 // No controllable window (lock screen, system dialog, …).
                 // The rails say hands off; wait briefly, then give up.
@@ -236,6 +259,7 @@ internal class LocalSession(
             }
             emptyPlans = 0
             val outcome = execute(plan, obs)
+            if (outcome == "ok") lastProgressMs = SystemClock.elapsedRealtime()
             lastResult = outcome
             val stepTotal = SystemClock.elapsedRealtime() - stepStart
             stepTimes += stepTotal
@@ -288,6 +312,7 @@ internal class LocalSession(
             done = false,
         )
         val outcome = execute(tapPlan, obs)
+        if (outcome == "ok") lastProgressMs = SystemClock.elapsedRealtime()
         logi("local vision tap result=$outcome")
         return if (outcome == "ok") "vision_ok" else outcome
     }
@@ -482,6 +507,7 @@ internal class LocalSession(
         private const val EMPTY_PLAN_LIMIT = 8
         private const val NO_WINDOW_LIMIT = 20
         private const val MAX_VISION_CONSULTS = 3
+        private const val IDLE_TIMEOUT_MS = 90_000L
         private const val SETTLE_MS = 250L
         private const val VERIFY_POLL_MS = 75L
         private const val VERIFY_TIMEOUT_MS = 1500L

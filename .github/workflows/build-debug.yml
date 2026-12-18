@@ -65,6 +65,26 @@ jobs:
           name: joyride-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+      # Phase 5: Rusty release build, signed with the project's own
+      # keystore (secrets-injected; keystore never enters the repo).
+      - name: Build release APK (assistant branch)
+        if: github.ref == 'refs/heads/local-mod/assistant'
+        env:
+          RUSTY_KEYSTORE_B64: ${{ secrets.RUSTY_KEYSTORE_B64 }}
+          RUSTY_KEYSTORE_PASSWORD: ${{ secrets.RUSTY_KEYSTORE_PASSWORD }}
+          RUSTY_KEY_ALIAS: ${{ secrets.RUSTY_KEY_ALIAS }}
+          RUSTY_KEY_PASSWORD: ${{ secrets.RUSTY_KEY_PASSWORD }}
+        run: |
+          echo "$RUSTY_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/rusty-release.jks"
+          export RUSTY_KEYSTORE_PATH="$RUNNER_TEMP/rusty-release.jks"
+          ./gradlew :app:assembleRelease --stacktrace
+      - name: Upload release APK
+        if: github.ref == 'refs/heads/local-mod/assistant'
+        uses: actions/upload-artifact@v4
+        with:
+          name: joyride-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
 
       - name: Upload test reports
         if: always()

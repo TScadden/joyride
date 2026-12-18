@@ -252,7 +252,7 @@ class RustyVoiceService : Service() {
             return
         }
         if (SkydiveWindows.instance == null) {
-            tts?.speak("Turn on Joyride Controls in Accessibility first.")
+            tts?.speak("Turn on Rusty Controls in Accessibility first.")
             return
         }
         val spec = ModelCatalog.ALL.firstOrNull { ModelStore.isInstalled(this, it) }
