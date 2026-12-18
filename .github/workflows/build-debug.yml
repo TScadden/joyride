@@ -29,7 +29,14 @@ jobs:
           SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
           echo "Using $SDKMANAGER (ANDROID_HOME=$ANDROID_HOME)"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" "platform-tools"
+          # The API 37 platform package is named 'platforms;android-37.0'
+          # (the local manual install used platform-37.0_r02.zip); discover
+          # the exact name from the repository listing instead of guessing.
+          "$SDKMANAGER" --list 2>/dev/null | grep -E 'platforms;android-3[67]' || true
+          PLATFORM_PKG="$("$SDKMANAGER" --list 2>/dev/null | grep -oE 'platforms;android-37(\.0)?' | sort -u | tail -1)"
+          echo "Platform package: $PLATFORM_PKG"
+          test -n "$PLATFORM_PKG"
+          "$SDKMANAGER" "$PLATFORM_PKG" "build-tools;37.0.0" "platform-tools"
 
       - name: Run debug unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
