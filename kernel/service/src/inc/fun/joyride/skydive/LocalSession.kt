@@ -9,6 +9,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import kotlin.coroutines.resume
 
@@ -44,6 +45,8 @@ internal class LocalSession(
     private var obsCounter = 0L
     private var totalActions = 0
     private var plans = 0
+    private val planTimes = ArrayList<Long>()
+    private val stepTimes = ArrayList<Long>()
 
     fun start() {
         scope.launch { run() }
@@ -64,6 +67,7 @@ internal class LocalSession(
         var emptyPlans = 0
         while (alive) {
             if (plans >= MAX_PLANS || totalActions >= MAX_ACTIONS) {
+                logSummary(sessionStart)
                 owner.end("Local task stopped: budget reached")
                 return
             }
@@ -73,14 +77,16 @@ internal class LocalSession(
             if (obs == null) {
                 // No controllable window (lock screen, system dialog, …).
                 // The rails say hands off; wait briefly, then give up.
-                if (++emptyPlans > NO_WINDOW_LIMIT) { owner.end("Local task stopped: no controllable window"); return }
+                if (++emptyPlans > NO_WINDOW_LIMIT) { logSummary(sessionStart); owner.end("Local task stopped: no controllable window"); return }
                 delay(SETTLE_MS)
                 continue
             }
             val serializeMs = SystemClock.elapsedRealtime() - stepStart
             val planStart = SystemClock.elapsedRealtime()
-            val plan = planner.plan(task, obs)
+            // Planners may block (Phase 2 runs a model); never on Main.
+            val plan = withContext(Dispatchers.Default) { planner.plan(task, obs) }
             val planMs = SystemClock.elapsedRealtime() - planStart
+            planTimes += planMs
             plans++
             Log.i(TAG, "local step obs=${obs.obsId} gen=${obs.windowGen} app=${obs.app} " +
                 "nodes=${obs.nodes.size} truncated=${obs.truncated} serialize=${serializeMs}ms plan=${planMs}ms " +
@@ -94,26 +100,43 @@ internal class LocalSession(
                 if (plan.done) {
                     Log.i(TAG, "local session complete in ${SystemClock.elapsedRealtime() - sessionStart}ms " +
                         "plans=$plans actions=$totalActions")
+                    logSummary(sessionStart)
                     owner.end(plan.say.ifBlank { "Local task done" })
                     return
                 }
                 // Planner is waiting for the world to settle; don't spin.
-                if (++emptyPlans > EMPTY_PLAN_LIMIT) { owner.end("Local task stopped: no progress"); return }
+                if (++emptyPlans > EMPTY_PLAN_LIMIT) { logSummary(sessionStart); owner.end("Local task stopped: no progress"); return }
                 delay(SETTLE_MS)
                 continue
             }
             emptyPlans = 0
             val outcome = execute(plan, obs)
             lastResult = outcome
-            Log.i(TAG, "local step result=$outcome step_total=${SystemClock.elapsedRealtime() - stepStart}ms")
+            val stepTotal = SystemClock.elapsedRealtime() - stepStart
+            stepTimes += stepTotal
+            Log.i(TAG, "local step result=$outcome step_total=${stepTotal}ms")
             if (plan.done) {
                 Log.i(TAG, "local session complete in ${SystemClock.elapsedRealtime() - sessionStart}ms " +
                     "plans=$plans actions=$totalActions outcome=$outcome")
+                logSummary(sessionStart)
                 if (outcome == "ok") owner.end(plan.say.ifBlank { "Local task done" })
                 else owner.end("Local task stopped: final step $outcome")
                 return
             }
         }
+    }
+
+    /**
+     * The benchmark record (SCOPE §5 Phase 2 gate): one summary line per
+     * session with per-stage medians, next to the per-step lines above.
+     */
+    private fun logSummary(sessionStart: Long) {
+        fun median(values: List<Long>): Long =
+            if (values.isEmpty()) -1 else values.sorted()[values.size / 2]
+        Log.i(TAG, "local summary planner=${planner.javaClass.simpleName} " +
+            "total_ms=${SystemClock.elapsedRealtime() - sessionStart} plans=$plans " +
+            "actions=$totalActions plan_median_ms=${median(planTimes)} " +
+            "step_median_ms=${median(stepTimes)}")
     }
 
     /** Execute one plan against the observation it was planned from. */

@@ -60,6 +60,9 @@ class SkydiveForeground : android.app.Service() {
         val projection = intent?.getParcelableExtra("projection", Intent::class.java)
         val task = intent?.getStringExtra("task")
         val localTask = intent?.getStringExtra("local_task")
+        val localPlanner = intent?.getStringExtra("planner") ?: "stub"
+        val localModel = intent?.getStringExtra("model")
+        val localBenchmark = intent?.getIntExtra("benchmark", 0) ?: 0
         val access = SkydiveWindows.instance
         if (access == null || projection == null || (task == null && localTask == null)) {
             stopSelf(); return START_NOT_STICKY
@@ -84,7 +87,7 @@ class SkydiveForeground : android.app.Service() {
             MainActivity.update(getString(R.string.connecting))
             StartWidget.refresh(this)
             check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
-            if (localTask != null) startLocal(localTask, projection) else {
+            if (localTask != null) startLocal(localTask, projection, localPlanner, localModel, localBenchmark) else {
                 peer = SkydivePeer(this, task!!, projection, captureSize()).also { it.start() }
                 main.postDelayed(deadline, handshake.toLong())
                 main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
@@ -111,7 +114,13 @@ class SkydiveForeground : android.app.Service() {
      * captured from it. The local loop drives the same dispatch() path the
      * peer used, with picture coordinates equal to screen pixels.
      */
-    private fun startLocal(task: String, projection: Intent) {
+    private fun startLocal(
+        task: String,
+        projection: Intent,
+        plannerKind: String,
+        modelId: String?,
+        benchmarkId: Int,
+    ) {
         runCatching {
             val manager = getSystemService(MediaProjectionManager::class.java)!!
             localProjection = manager.getMediaProjection(Activity.RESULT_OK, projection)!!.apply {
@@ -121,7 +130,26 @@ class SkydiveForeground : android.app.Service() {
             }
         }.onFailure { Log.w("Joyride", "Local projection grant unused", it) }
         armLocalDisplay()
-        local = LocalSession(this, ax, task).also { it.start() }
+        if (benchmarkId > 0) Log.i("Joyride", "local benchmark task #$benchmarkId")
+        local = LocalSession(this, ax, task, buildPlanner(plannerKind, modelId)).also { it.start() }
+    }
+
+    /**
+     * Phase 2 planner selector: the stub stays the default; the on-device
+     * model planner is chosen explicitly from the Local task screen, and
+     * only when its model file is actually installed — a missing model
+     * falls back to the stub with a log line, never to a broken session.
+     */
+    private fun buildPlanner(plannerKind: String, modelId: String?): LocalPlanner {
+        if (plannerKind != "llama") return StubPlanner()
+        val spec = ModelCatalog.byId(modelId) ?: ModelCatalog.DEFAULT
+        val file = inc.`fun`.joyride.ModelStore.file(this, spec)
+        if (!inc.`fun`.joyride.ModelStore.isInstalled(this, spec)) {
+            Log.w("Joyride", "local planner: model ${spec.id} not installed; using stub")
+            return StubPlanner()
+        }
+        Log.i("Joyride", "local planner: llama model=${spec.id}")
+        return LlamaPlanner(this, spec, file)
     }
 
     /** In local mode the picture is the display itself; keep dispatch armed. */
