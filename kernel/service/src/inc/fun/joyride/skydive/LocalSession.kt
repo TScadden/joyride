@@ -39,6 +39,7 @@ internal class LocalSession(
     private val ax: SkydiveWindows,
     private val task: String,
     private val planner: LocalPlanner = StubPlanner(),
+    private val vision: VisionConsult? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     @Volatile private var stopped = false
@@ -50,6 +51,8 @@ internal class LocalSession(
     private var typeFailure: String? = null
     private var commandTried = false
     private var handledBy = "planner"
+    private var visionConsults = 0
+    private var visionTapJustLanded = false
 
     fun start() {
         scope.launch { run() }
@@ -84,7 +87,8 @@ internal class LocalSession(
         val node = if (action.node >= 0) obs.node(action.node) else null
         val label = node?.text?.ifBlank { node.desc }?.ifBlank { null }
         return when (action.op) {
-            "tap" -> "tap ${label ?: "node ${action.node}"}"
+            "tap" -> if (action.node >= 0) "tap ${label ?: "node ${action.node}"}"
+                else "tap (${action.x}, ${action.y})"
             "long_press" -> "long-press ${label ?: "node ${action.node}"}"
             "type" -> "type \"${action.text.take(24)}\""
             "key" -> "key ${action.key}"
@@ -164,6 +168,21 @@ internal class LocalSession(
                 }
                 logi("local path=planner")
             }
+            // Vision fallback, tree-side trigger (Phase 3): a bare tree
+            // (nothing tappable, typeable, or scrollable) cannot support
+            // any next step. Consult vision once for the task itself —
+            // capped per session, and never twice in a row off the back
+            // of a vision tap that already landed.
+            if (vision != null && visionConsults < MAX_VISION_CONSULTS &&
+                !visionTapJustLanded && obs.focusedNode < 0 &&
+                VisionTrigger.isTreeBare(obs)) {
+                val outcome = consultVision(task, obs, reason = "bare_tree")
+                lastResult = outcome
+                if (outcome == "vision_ok") visionTapJustLanded = true
+                if (!alive) return
+                continue
+            }
+            if (!VisionTrigger.isTreeBare(obs)) visionTapJustLanded = false
             val serializeMs = SystemClock.elapsedRealtime() - stepStart
             val planStart = SystemClock.elapsedRealtime()
             stage("Thinking", planner.javaClass.simpleName)
@@ -179,6 +198,23 @@ internal class LocalSession(
             if (plan.forObs != obs.obsId) {
                 Log.w(TAG, "local plan for stale obs ${plan.forObs}, re-planning")
                 lastResult = "failed"
+                continue
+            }
+            if (plan.needVision) {
+                // The planner asked for eyes (Phase 3): consult vision
+                // INSTEAD of executing this plan's actions blind.
+                if (vision == null || visionConsults >= MAX_VISION_CONSULTS) {
+                    logi("local vision requested but unavailable " +
+                        "(installed=${vision != null}, consults=$visionConsults)")
+                    lastResult = "vision_unavailable"
+                    continue
+                }
+                val target = plan.say
+                    .replace(Regex("^find:\\s*", RegexOption.IGNORE_CASE), "")
+                    .ifBlank { task }
+                val outcome = consultVision(target, obs, reason = "planner_request")
+                lastResult = outcome
+                if (!alive) return
                 continue
             }
             if (plan.actions.isEmpty()) {
@@ -222,6 +258,41 @@ internal class LocalSession(
     }
 
     /**
+     * One vision consult (Phase 3): screenshot, locate, and — when the
+     * target is found — a coordinate tap through the normal execute
+     * path, verified like any other action. Every consult is logged
+     * with its reason and result so the benchmark can measure the
+     * vision rate against the <20%-of-steps target. Returns an outcome
+     * string for the loop's lastResult bookkeeping.
+     */
+    private suspend fun consultVision(target: String, obs: Observation, reason: String): String {
+        val consult = vision ?: return "vision_unavailable"
+        visionConsults++
+        stage("Looking", target)
+        val shot = LocalScreenshot.capture(ax)
+        if (shot == null) {
+            logi("local vision n=$visionConsults reason=$reason target='$target' screenshot=failed")
+            return "vision_failed"
+        }
+        val found = withContext(Dispatchers.Default) { consult.locate(task, target, shot) }
+        logi("local vision n=$visionConsults reason=$reason target='$target' " +
+            "found=${found != null} at=${found?.let { "${it.x},${it.y}" } ?: "-"} " +
+            "label='${found?.label ?: ""}'")
+        if (found == null) return "vision_not_found"
+        val tapPlan = ActionPlan(
+            planId = 10_000L + visionConsults,
+            forObs = obs.obsId,
+            actions = listOf(PlanAction("tap", x = found.x, y = found.y,
+                expect = Expect(Expect.Kind.ANY_CHANGE))),
+            say = "Tap ${found.label.ifBlank { target }} (vision)",
+            done = false,
+        )
+        val outcome = execute(tapPlan, obs)
+        logi("local vision tap result=$outcome")
+        return if (outcome == "ok") "vision_ok" else outcome
+    }
+
+    /**
      * The benchmark record (SCOPE §5 Phase 2 gate): one summary line per
      * session with per-stage medians, next to the per-step lines above.
      */
@@ -229,6 +300,7 @@ internal class LocalSession(
         fun median(values: List<Long>): Long =
             if (values.isEmpty()) -1 else values.sorted()[values.size / 2]
         logi("local summary planner=${planner.javaClass.simpleName} handled_by=$handledBy " +
+            "vision_consults=$visionConsults " +
             "total_ms=${SystemClock.elapsedRealtime() - sessionStart} plans=$plans " +
             "actions=$totalActions plan_median_ms=${median(planTimes)} " +
             "step_median_ms=${median(stepTimes)}")
@@ -266,7 +338,7 @@ internal class LocalSession(
                     }
                 }
                 else -> {
-                    val ok = dispatch(action, node, before.windowGen)
+                    val ok = dispatch(action, node, before)
                     logi("local action op=${action.op} node=${action.node} ok=$ok " +
                         "dispatch=${SystemClock.elapsedRealtime() - dispatchStart}ms")
                     if (!ok) return "interrupted"
@@ -340,12 +412,21 @@ internal class LocalSession(
     }
 
     /** Translate one protocol action into the existing dispatch vocabulary. */
-    private suspend fun dispatch(action: PlanAction, node: TreeNodeData?, windowGen: Long): Boolean {
+    private suspend fun dispatch(action: PlanAction, node: TreeNodeData?, obs: Observation): Boolean {
+        val windowGen = obs.windowGen
         val params = JSONObject().put("input_window", windowGen)
         val method = when (action.op) {
             "tap" -> {
-                if (node == null) return false
-                params.put("x", node.centerX).put("y", node.centerY)
+                if (node != null) {
+                    params.put("x", node.centerX).put("y", node.centerY)
+                } else if (action.x in 0..1000 && action.y in 0..1000) {
+                    // Vision-grounded coordinate tap (Phase 3): action
+                    // x/y are the protocol's relative 0..1000 space; the
+                    // local picture is the display itself, so scale to
+                    // the observation's pixel dimensions.
+                    params.put("x", action.x * obs.width / 1000)
+                        .put("y", action.y * obs.height / 1000)
+                } else return false
                 "click"
             }
             "long_press" -> {
@@ -400,6 +481,7 @@ internal class LocalSession(
         private const val MAX_ACTIONS = 50
         private const val EMPTY_PLAN_LIMIT = 8
         private const val NO_WINDOW_LIMIT = 20
+        private const val MAX_VISION_CONSULTS = 3
         private const val SETTLE_MS = 250L
         private const val VERIFY_POLL_MS = 75L
         private const val VERIFY_TIMEOUT_MS = 1500L

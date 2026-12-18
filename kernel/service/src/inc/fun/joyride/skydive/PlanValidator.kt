@@ -123,6 +123,12 @@ object PlanValidator {
                 "tap", "long_press" -> {
                     val node = obs.node(action.node)
                     when {
+                        // Node-less tap: only as a vision-grounded
+                        // coordinate tap in relative 0..1000 space.
+                        action.node < 0 && action.op == "tap" -> {
+                            if (action.x !in 0..1000 || action.y !in 0..1000)
+                                errors.add("$where: node-less tap needs x and y in 0..1000")
+                        }
                         node == null ->
                             errors.add("$where: node ${action.node} is not in the observation")
                         node.password ->

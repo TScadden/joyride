@@ -63,6 +63,7 @@ class LocalActivity : Activity() {
     private lateinit var modelStatus: TextView
     private lateinit var downloadButton: Button
     private lateinit var downloadProgress: ProgressBar
+    private lateinit var visionStatus: TextView
     private lateinit var voiceStatus: TextView
     private lateinit var wakeButton: Button
     private lateinit var statusStage: TextView
@@ -198,6 +199,15 @@ class LocalActivity : Activity() {
             setOnClickListener { talkNow() }
         }, topDp = 6, height = dp(48))
 
+        // --- Vision fallback (Phase 3): model pair download. ---
+        root.spaced(sectionHeader("Vision fallback"), topDp = 20)
+        visionStatus = TextView(this).apply { textSize = 13f }
+        root.spaced(visionStatus, topDp = 4)
+        root.spaced(Button(this).apply {
+            text = "Download vision model"
+            setOnClickListener { downloadVision() }
+        }, topDp = 6)
+
         // --- Benchmarks behind one expander (fix1). ---
         val benchmarkBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -238,6 +248,7 @@ class LocalActivity : Activity() {
         setContentView(scroll)
         refreshModelUi()
         refreshVoiceUi()
+        refreshVisionUi()
         renderStatus()
     }
 
@@ -246,6 +257,7 @@ class LocalActivity : Activity() {
         LocalStatus.addListener(statusListener)
         renderStatus()
         refreshVoiceUi()
+        refreshVisionUi()
     }
 
     override fun onPause() {
@@ -315,6 +327,58 @@ class LocalActivity : Activity() {
                 downloading = false
                 downloadProgress.visibility = View.GONE
                 refreshModelUi()
+            }
+        }
+    }
+
+    // --- Vision fallback (Phase 3) ------------------------------------------
+
+    private fun refreshVisionUi() {
+        if (!::visionStatus.isInitialized) return
+        val spec = inc.`fun`.joyride.skydive.VisionCatalog.DEFAULT
+        val missing = spec.files.filter { !ModelStore.isInstalled(this, it) }
+        visionStatus.text = if (missing.isEmpty()) {
+            "Vision model installed (${spec.displayName}). Used only when " +
+                "the screen tree cannot support the next step."
+        } else {
+            "Vision model not downloaded (${spec.displayName}). " +
+                "It lets Rusty look at the screen when the control tree " +
+                "comes up empty — pictures, unlabeled icons, canvas areas."
+        }
+    }
+
+    private fun downloadVision() {
+        if (downloading) return
+        val spec = inc.`fun`.joyride.skydive.VisionCatalog.DEFAULT
+        val missing = spec.files.filter { !ModelStore.isInstalled(this, it) }
+        if (missing.isEmpty()) {
+            Toast.makeText(this, "Vision model is already installed.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        downloading = true
+        downloadProgress.visibility = View.VISIBLE
+        downloadProgress.progress = 0
+        scope.launch {
+            try {
+                for (file in missing) {
+                    ModelStore.download(this@LocalActivity, file) { done, total ->
+                        runOnUiThread {
+                            downloadProgress.progress =
+                                if (total > 0) (done * 1000 / total).toInt() else 0
+                            visionStatus.text = "Downloading ${file.displayName}: " +
+                                "${done / 1_000_000} MB of ${total / 1_000_000} MB"
+                        }
+                    }
+                }
+                Toast.makeText(this@LocalActivity, "Vision model downloaded and verified.",
+                    Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(this@LocalActivity, "Vision download failed: ${e.message}",
+                    Toast.LENGTH_LONG).show()
+            } finally {
+                downloading = false
+                downloadProgress.visibility = View.GONE
+                refreshVisionUi()
             }
         }
     }

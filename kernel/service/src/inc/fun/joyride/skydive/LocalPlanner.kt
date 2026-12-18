@@ -21,12 +21,18 @@ data class PlanAction(
     val text: String = "",
     val key: String = "",
     val dir: String = "",
+    /** Relative 0..1000 coordinates for a node-less tap (Phase 3 vision). */
+    val x: Int = -1,
+    val y: Int = -1,
     val expect: Expect = Expect.NONE,
 ) {
     fun toJson(): JSONObject {
         val json = JSONObject().put("op", op)
         when (op) {
-            "tap", "long_press" -> json.put("node", node)
+            "tap", "long_press" -> {
+                if (node >= 0) json.put("node", node)
+                else if (x >= 0 && y >= 0) json.put("x", x).put("y", y)
+            }
             "type" -> {
                 json.put("text", text)
                 if (node >= 0) json.put("node", node)
@@ -45,6 +51,8 @@ data class PlanAction(
             text = json.optString("text"),
             key = json.optString("key"),
             dir = json.optString("dir"),
+            x = json.optInt("x", -1),
+            y = json.optInt("y", -1),
         )
     }
 }

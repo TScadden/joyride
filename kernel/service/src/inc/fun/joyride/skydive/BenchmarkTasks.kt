@@ -28,6 +28,13 @@ object BenchmarkTasks {
             "No navigation start."),
         BenchmarkTask(10, "Open Messages and open the top conversation",
             "Read-only; no sends."),
+        // Phase 3 vision tasks: the target is a picture or an unlabeled
+        // icon, so the tree alone cannot ground it — these measure the
+        // vision fallback (and its rate against the <20% target).
+        BenchmarkTask(11, "Open Photos and tap the first picture in the grid",
+            "Vision task: grid thumbnails carry no text."),
+        BenchmarkTask(12, "Open Camera and tap the shutter button",
+            "Vision task: the shutter is an unlabeled icon."),
     )
 
     fun byId(id: Int): BenchmarkTask? = ALL.firstOrNull { it.id == id }

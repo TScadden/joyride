@@ -55,3 +55,50 @@ object ModelCatalog {
 
     fun byId(id: String?): ModelSpec? = ALL.firstOrNull { it.id == id }
 }
+
+/**
+ * Phase 3 vision fallback model (SCOPE §2/§3): a matched pair — the
+ * language model GGUF plus its mmproj vision encoder — downloaded
+ * in-app like every other model, pinned by size + SHA-256 (hashes from
+ * the official Qwen repo's LFS metadata, Dec 18, 2026). Kept out of
+ * [ModelCatalog.ALL]: it is not a planner choice, it is the fallback
+ * the loop consults when the tree cannot support the next step.
+ */
+data class VisionSpec(
+    val id: String,
+    val displayName: String,
+    val model: ModelSpec,
+    val mmproj: ModelSpec,
+) {
+    val totalBytes: Long get() = model.sizeBytes + mmproj.sizeBytes
+    val files: List<ModelSpec> get() = listOf(model, mmproj)
+}
+
+object VisionCatalog {
+    val QWEN3_VL_4B = VisionSpec(
+        id = "qwen3-vl-4b",
+        displayName = "Qwen3-VL-4B Instruct (Q4_K_M + Q8_0 vision encoder, ~3.0 GB)",
+        model = ModelSpec(
+            id = "qwen3-vl-4b-instruct-q4_k_m",
+            displayName = "Qwen3-VL-4B Instruct Q4_K_M",
+            fileName = "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+            url = "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/" +
+                "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+            sizeBytes = 2_497_281_664L,
+            sha256 = "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a",
+            license = "Apache-2.0",
+        ),
+        mmproj = ModelSpec(
+            id = "qwen3-vl-4b-mmproj-q8_0",
+            displayName = "Qwen3-VL-4B vision encoder (mmproj) Q8_0",
+            fileName = "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+            url = "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/" +
+                "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+            sizeBytes = 453_974_304L,
+            sha256 = "30ba2c7dd3127a4561b6cba9d13d0f711c91bdb38742e2f56d73c8cb596bd06d",
+            license = "Apache-2.0",
+        ),
+    )
+
+    val DEFAULT: VisionSpec = QWEN3_VL_4B
+}

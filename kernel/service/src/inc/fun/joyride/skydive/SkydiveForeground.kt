@@ -152,7 +152,26 @@ class SkydiveForeground : android.app.Service() {
         }.onFailure { Log.w("Joyride", "Local projection grant unused", it) }
         armLocalDisplay()
         if (benchmarkId > 0) Log.i("Joyride", "local benchmark task #$benchmarkId")
-        local = LocalSession(this, ax, task, buildPlanner(plannerKind, modelId)).also { it.start() }
+        local = LocalSession(this, ax, task, buildPlanner(plannerKind, modelId),
+            buildVision()).also { it.start() }
+    }
+
+    /**
+     * Phase 3 vision fallback: available whenever both vision model
+     * files are installed, whatever planner the session uses. The
+     * consult loads lazily through the shared model slot, so sessions
+     * that never need eyes never pay for it.
+     */
+    private fun buildVision(): VisionConsult? {
+        val spec = VisionCatalog.DEFAULT
+        val modelFile = inc.`fun`.joyride.ModelStore.file(this, spec.model)
+        val mmprojFile = inc.`fun`.joyride.ModelStore.file(this, spec.mmproj)
+        if (!inc.`fun`.joyride.ModelStore.isInstalled(this, spec.model) ||
+            !inc.`fun`.joyride.ModelStore.isInstalled(this, spec.mmproj)) {
+            Log.i("Joyride", "vision fallback not installed; tree-only session")
+            return null
+        }
+        return LlamaVisionConsult(this, spec, modelFile, mmprojFile)
     }
 
     /**

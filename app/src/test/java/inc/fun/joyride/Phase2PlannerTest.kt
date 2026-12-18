@@ -149,8 +149,9 @@ class Phase2PlannerTest {
     // --- Benchmark -----------------------------------------------------------
 
     @Test fun benchmarkHasTheTenPlanTasks() {
-        assertEquals(10, BenchmarkTasks.ALL.size)
-        assertEquals((1..10).toList(), BenchmarkTasks.ALL.map { it.id })
+        // The original ten, plus the two Phase 3 vision tasks (11, 12).
+        assertEquals(12, BenchmarkTasks.ALL.size)
+        assertEquals((1..12).toList(), BenchmarkTasks.ALL.map { it.id })
         assertTrue(BenchmarkTasks.ALL.all { it.text.isNotBlank() })
         assertEquals("Open Clock and start a 30 second timer", BenchmarkTasks.ALL[0].text)
     }

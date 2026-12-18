@@ -48,8 +48,6 @@ class LlamaPlanner(
     private val modelFile: File,
 ) : LocalPlanner {
     private val appContext = context.applicationContext
-    private val loadLock = Any()
-    @Volatile private var model: Model? = null
     private var planCounter = 0L
     private val history = ArrayList<String>()
     private var pendingSummary: String? = null
@@ -120,10 +118,11 @@ class LlamaPlanner(
         return sb.toString()
     }
 
-    private fun ensureLoaded(): Model {
-        model?.let { return it }
-        synchronized(loadLock) {
-            model?.let { return it }
+    private fun ensureLoaded(): Model =
+        // Through the shared slot (Phase 3): if the vision model was
+        // consulted since, this reloads the planner — one resident
+        // llama.cpp model at a time, by llama-bro's own rule.
+        LlamaModelSlot.acquire("planner:${spec.id}") {
             val start = SystemClock.elapsedRealtime()
             val loaded = runBlocking {
                 LlamaBro.create(appContext).loadModel(
@@ -134,10 +133,8 @@ class LlamaPlanner(
                 }
             }
             Log.i(TAG, "llama load model=${spec.id} ms=${SystemClock.elapsedRealtime() - start}")
-            model = loaded
-            return loaded
+            loaded
         }
-    }
 
     /** One generation; returns the raw reply text. Timings are logged. */
     private fun generate(model: Model, userPrompt: String): String = runBlocking {
@@ -205,7 +202,7 @@ Rules:
 - Set "done":true with an empty actions list when the task is complete, and say what was accomplished in "say".
 - If the screen does not contain what you need, scroll or use the back key. If you cannot proceed, set "done":true and explain why in "say".
 - "say" is a short present-tense description of this step.
-- Set "need_vision":true only when the tree cannot tell you what is on screen."""
+- Set "need_vision":true only when the tree cannot tell you what is on screen (an image, an unlabeled icon, a canvas). Then make "say" name the exact thing to find, like "Find: the round shutter button", and leave actions empty; the vision fallback will look at the actual screen and tap it."""
 
         const val PLAN_SCHEMA = """{
   "type": "object",
@@ -217,6 +214,8 @@ Rules:
         "properties": {
           "op": {"type": "string", "enum": ["tap", "long_press", "type", "key", "scroll", "swipe", "expect", "open_app"]},
           "node": {"type": "integer"},
+          "x": {"type": "integer"},
+          "y": {"type": "integer"},
           "text": {"type": "string"},
           "key": {"type": "string"},
           "dir": {"type": "string"},
