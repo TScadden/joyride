@@ -32,6 +32,19 @@ android {
             keyPassword = storePassword
         }
     }
+    // Phase 5: Rusty's own release identity. The keystore lives outside
+    // the repo (~/workspace/joyride-signing/); CI injects it via secrets
+    // as RUSTY_KEYSTORE_PATH et al. Absent the env vars there is no
+    // "rusty" config and the release build type keeps its prior signing.
+    val rustyStorePath = System.getenv("RUSTY_KEYSTORE_PATH")
+    if (rustyStorePath != null) {
+        signingConfigs.create("rusty") {
+            storeFile = file(rustyStorePath)
+            storePassword = System.getenv("RUSTY_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("RUSTY_KEY_ALIAS") ?: "rusty"
+            keyPassword = System.getenv("RUSTY_KEY_PASSWORD")
+        }
+    }
     // Fixed project debug key (signing/debug.keystore, committed on purpose:
     // it is the standard androiddebugkey credential). CI runners each mint
     // their own ephemeral ~/.android/debug.keystore, which made every CI
