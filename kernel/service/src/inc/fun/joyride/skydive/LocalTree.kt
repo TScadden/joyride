@@ -356,12 +356,27 @@ object TreeDiffer {
                 unpaired += node
             }
         }
+        // The tiers run as full PASSES, not per node: if each node
+        // fell through to bounds pairing immediately, a NEW row at
+        // the top of a list (processed first) would steal the shifted
+        // row's previous slot by position before that row's label
+        // pass ever ran — the exact mislabeling the tier order exists
+        // to prevent.
+        val stillUnpaired = ArrayList<TreeNodeData>()
         for (node in unpaired) {
-            val byLabel = pool.indexOfFirst {
+            val idx = pool.indexOfFirst {
                 it.role == node.role && it.text == node.text && it.desc == node.desc &&
                     (it.text.isNotEmpty() || it.desc.isNotEmpty())
             }
-            val idx = if (byLabel >= 0) byLabel else pool.indexOfFirst {
+            if (idx >= 0) {
+                pool.removeAt(idx)
+                changed += node
+            } else {
+                stillUnpaired += node
+            }
+        }
+        for (node in stillUnpaired) {
+            val idx = pool.indexOfFirst {
                 it.role == node.role && it.left == node.left && it.top == node.top &&
                     it.right == node.right && it.bottom == node.bottom
             }
