@@ -12,6 +12,7 @@ on:
       - local-mod/vision
       - local-mod/assistant
       - local-mod/fix2
+      - local-mod/fix3
 
 jobs:
   build:
