@@ -5,6 +5,9 @@ build/
 local.properties
 *.jks
 *.keystore
+# Exception: the project's fixed DEBUG keystore is committed on purpose so
+# CI and local debug builds share one stable signature.
+!signing/debug.keystore
 *.apk
 *.aab
 *.pem
