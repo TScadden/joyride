@@ -24,13 +24,50 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
     private val banner = SkydiveAnnouncement(ax, announcementMs)
     private val ink = SkydiveInk(ax)
     private val pointer = SkydivePointer(ax)
+    // Local-mode stage line (fix1): a small pill under the announcement
+    // banner, so the session's stage is visible on screen, not only in
+    // logcat. Blank text hides it; the cloud flow never sets it.
+    private val status = TextView(ax).apply {
+        background = GradientDrawable().apply {
+            setColor(0xd9101014.toInt())
+            cornerRadius = dp(14).toFloat()
+            setStroke(maxOf(1, dp(1) - 1), 0x55ffffff)
+        }
+        textSize = 12f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(Color.WHITE)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+        maxWidth = dp(300)
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        visibility = View.GONE
+    }
+    private val header = LinearLayout(ax).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        addView(banner, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        addView(status, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+            .apply { topMargin = dp(6) })
+    }
     private val layer = FrameLayout(ax).apply {
         clipChildren = false
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         addView(ink, MATCH_PARENT, MATCH_PARENT)
         addView(pointer, MATCH_PARENT, MATCH_PARENT)
-        addView(banner, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        addView(header, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
             .apply { setMargins(dp(16), topInset + dp(8), dp(16), dp(48)) })
+    }
+
+    /** Show the local loop's current stage next to the session visuals. */
+    fun setStatus(text: String) {
+        if (text.isBlank()) {
+            status.visibility = View.GONE
+        } else {
+            status.text = text
+            status.visibility = View.VISIBLE
+        }
     }
     init {
         pointer.connecting()

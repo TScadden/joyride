@@ -112,14 +112,15 @@ class LocalPlannerTest {
         val stub = StubPlanner()
         val task = "Open Clock and start a 30 second timer"
 
-        // 1. Launcher: Clock icon present → tap it, expect a window change.
+        // 1. Launcher: the open_app fast path fires first (fix1), expect a
+        // window change. No drawer archaeology when the intent resolves.
         val launcher = obs("com.google.android.apps.nexuslauncher", listOf(
             node(1), node(2, text = "Clock"), node(3, text = "Camera")))
         val p1 = stub.plan(task, launcher)
         assertFalse(p1.done)
         assertEquals(1, p1.actions.size)
-        assertEquals("tap", p1.actions[0].op)
-        assertEquals(2, p1.actions[0].node)
+        assertEquals("open_app", p1.actions[0].op)
+        assertEquals("Clock", p1.actions[0].text)
         assertEquals(Expect.Kind.WINDOW_CHANGE, p1.actions[0].expect.kind)
 
         // 2. Clock app on the Alarm tab → tap the Timer tab.
@@ -152,12 +153,29 @@ class LocalPlannerTest {
     @Test fun stubOpensDrawerThenFailsCleanlyWhenAppMissing() {
         val stub = StubPlanner()
         val launcher = obs("com.android.launcher3", listOf(node(1), node(2, text = "Camera")))
+        // open_app first; when the phone is still on the launcher for the
+        // next plan, the stub falls back to the drawer swipe, then gives
+        // up cleanly when the icon is nowhere.
         val p1 = stub.plan("Open Clock", launcher)
-        assertEquals("swipe", p1.actions.single().op)
+        assertEquals("open_app", p1.actions.single().op)
         val p2 = stub.plan("Open Clock", launcher)
-        assertTrue(p2.done)
-        assertTrue(p2.actions.isEmpty())
-        assertTrue(p2.say.contains("could not find"))
+        assertEquals("swipe", p2.actions.single().op)
+        val p3 = stub.plan("Open Clock", launcher)
+        assertTrue(p3.done)
+        assertTrue(p3.actions.isEmpty())
+        assertTrue(p3.say.contains("could not find"))
+    }
+
+    @Test fun stubFallsBackToIconTapWhenOpenAppFails() {
+        val stub = StubPlanner()
+        val launcher = obs("com.google.android.apps.nexuslauncher", listOf(
+            node(1), node(2, text = "Clock"), node(3, text = "Camera")))
+        val p1 = stub.plan("Open Clock", launcher)
+        assertEquals("open_app", p1.actions.single().op)
+        // Still on the launcher next step: the icon tap takes over.
+        val p2 = stub.plan("Open Clock", launcher)
+        assertEquals("tap", p2.actions.single().op)
+        assertEquals(2, p2.actions.single().node)
     }
 
     @Test fun stubStateResetsWhenTaskChanges() {
@@ -166,6 +184,7 @@ class LocalPlannerTest {
             node(1), node(2, text = "Clock"), node(3, text = "Camera")))
         stub.plan("Open Clock", launcher)
         val again = stub.plan("Open Camera", launcher)
-        assertEquals(3, again.actions.single().node)
+        assertEquals("open_app", again.actions.single().op)
+        assertEquals("Camera", again.actions.single().text)
     }
 }

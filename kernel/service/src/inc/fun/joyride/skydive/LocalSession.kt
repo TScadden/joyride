@@ -47,9 +47,49 @@ internal class LocalSession(
     private var plans = 0
     private val planTimes = ArrayList<Long>()
     private val stepTimes = ArrayList<Long>()
+    private var typeFailure: String? = null
 
     fun start() {
         scope.launch { run() }
+    }
+
+    // --- Visible state (fix1) ---------------------------------------------
+    // Everything the session knows is mirrored into LocalStatus (the Local
+    // task screen renders it) and the stage line also goes to the session
+    // overlay, so "thinking" and "stuck" are never indistinguishable again.
+
+    private fun stage(stage: String, detail: String = "") {
+        LocalStatus.update(stage = stage, detail = detail,
+            steps = plans, actions = totalActions)
+        owner.localStage(if (detail.isBlank()) stage else "$stage: $detail")
+    }
+
+    private fun logi(message: String) {
+        Log.i(TAG, message)
+        LocalStatus.log(message)
+    }
+
+    /** End the session with the outcome on every visible surface. */
+    private fun finish(message: String, failed: Boolean) {
+        LocalStatus.update(
+            stage = if (failed) "Failed" else "Done", detail = message,
+            steps = plans, actions = totalActions, running = false)
+        owner.localStage(if (failed) "Failed" else "Done")
+        owner.end(message)
+    }
+
+    private fun describe(action: PlanAction, obs: Observation): String {
+        val node = if (action.node >= 0) obs.node(action.node) else null
+        val label = node?.text?.ifBlank { node.desc }?.ifBlank { null }
+        return when (action.op) {
+            "tap" -> "tap ${label ?: "node ${action.node}"}"
+            "long_press" -> "long-press ${label ?: "node ${action.node}"}"
+            "type" -> "type \"${action.text.take(24)}\""
+            "key" -> "key ${action.key}"
+            "scroll", "swipe" -> "${action.op} ${action.dir}"
+            "open_app" -> "open ${action.text}"
+            else -> action.op
+        }
     }
 
     fun stop() {
@@ -61,36 +101,44 @@ internal class LocalSession(
 
     private suspend fun run() {
         val sessionStart = SystemClock.elapsedRealtime()
-        Log.i(TAG, "local session start task='$task'")
+        LocalStatus.reset()
+        logi("local session start task='$task'")
         owner.connected(false)
         var lastResult = "none"
         var emptyPlans = 0
         while (alive) {
             if (plans >= MAX_PLANS || totalActions >= MAX_ACTIONS) {
                 logSummary(sessionStart)
-                owner.end("Local task stopped: budget reached")
+                finish("Local task stopped: budget reached", failed = true)
                 return
             }
             val stepStart = SystemClock.elapsedRealtime()
+            stage("Reading screen")
             owner.observe()
             val obs = LocalCapture.capture(ax, owner, ++obsCounter, lastResult)
             if (obs == null) {
                 // No controllable window (lock screen, system dialog, …).
                 // The rails say hands off; wait briefly, then give up.
-                if (++emptyPlans > NO_WINDOW_LIMIT) { logSummary(sessionStart); owner.end("Local task stopped: no controllable window"); return }
+                if (++emptyPlans > NO_WINDOW_LIMIT) {
+                    logSummary(sessionStart)
+                    finish("Local task stopped: no controllable window", failed = true)
+                    return
+                }
                 delay(SETTLE_MS)
                 continue
             }
             val serializeMs = SystemClock.elapsedRealtime() - stepStart
             val planStart = SystemClock.elapsedRealtime()
+            stage("Thinking", planner.javaClass.simpleName)
             // Planners may block (Phase 2 runs a model); never on Main.
             val plan = withContext(Dispatchers.Default) { planner.plan(task, obs) }
             val planMs = SystemClock.elapsedRealtime() - planStart
             planTimes += planMs
             plans++
-            Log.i(TAG, "local step obs=${obs.obsId} gen=${obs.windowGen} app=${obs.app} " +
+            logi("local step obs=${obs.obsId} gen=${obs.windowGen} app=${obs.app} " +
                 "nodes=${obs.nodes.size} truncated=${obs.truncated} serialize=${serializeMs}ms plan=${planMs}ms " +
                 "plan_id=${plan.planId} actions=${plan.actions.size} done=${plan.done} say='${plan.say}'")
+            if (plan.say.isNotBlank()) stage("Thinking", plan.say)
             if (plan.forObs != obs.obsId) {
                 Log.w(TAG, "local plan for stale obs ${plan.forObs}, re-planning")
                 lastResult = "failed"
@@ -98,14 +146,18 @@ internal class LocalSession(
             }
             if (plan.actions.isEmpty()) {
                 if (plan.done) {
-                    Log.i(TAG, "local session complete in ${SystemClock.elapsedRealtime() - sessionStart}ms " +
+                    logi("local session complete in ${SystemClock.elapsedRealtime() - sessionStart}ms " +
                         "plans=$plans actions=$totalActions")
                     logSummary(sessionStart)
-                    owner.end(plan.say.ifBlank { "Local task done" })
+                    finish(plan.say.ifBlank { "Local task done" }, failed = false)
                     return
                 }
                 // Planner is waiting for the world to settle; don't spin.
-                if (++emptyPlans > EMPTY_PLAN_LIMIT) { logSummary(sessionStart); owner.end("Local task stopped: no progress"); return }
+                if (++emptyPlans > EMPTY_PLAN_LIMIT) {
+                    logSummary(sessionStart)
+                    finish("Local task stopped: no progress", failed = true)
+                    return
+                }
                 delay(SETTLE_MS)
                 continue
             }
@@ -114,13 +166,19 @@ internal class LocalSession(
             lastResult = outcome
             val stepTotal = SystemClock.elapsedRealtime() - stepStart
             stepTimes += stepTotal
-            Log.i(TAG, "local step result=$outcome step_total=${stepTotal}ms")
+            logi("local step result=$outcome step_total=${stepTotal}ms")
+            if (outcome == "type_failed") {
+                // Loud, with the reasons — never a silent retry loop.
+                logSummary(sessionStart)
+                finish("Typing failed: ${typeFailure ?: "unknown reason"}", failed = true)
+                return
+            }
             if (plan.done) {
-                Log.i(TAG, "local session complete in ${SystemClock.elapsedRealtime() - sessionStart}ms " +
+                logi("local session complete in ${SystemClock.elapsedRealtime() - sessionStart}ms " +
                     "plans=$plans actions=$totalActions outcome=$outcome")
                 logSummary(sessionStart)
-                if (outcome == "ok") owner.end(plan.say.ifBlank { "Local task done" })
-                else owner.end("Local task stopped: final step $outcome")
+                if (outcome == "ok") finish(plan.say.ifBlank { "Local task done" }, failed = false)
+                else finish("Local task stopped: final step $outcome", failed = true)
                 return
             }
         }
@@ -133,7 +191,7 @@ internal class LocalSession(
     private fun logSummary(sessionStart: Long) {
         fun median(values: List<Long>): Long =
             if (values.isEmpty()) -1 else values.sorted()[values.size / 2]
-        Log.i(TAG, "local summary planner=${planner.javaClass.simpleName} " +
+        logi("local summary planner=${planner.javaClass.simpleName} " +
             "total_ms=${SystemClock.elapsedRealtime() - sessionStart} plans=$plans " +
             "actions=$totalActions plan_median_ms=${median(planTimes)} " +
             "step_median_ms=${median(stepTimes)}")
@@ -146,20 +204,42 @@ internal class LocalSession(
             if (!alive) return "interrupted"
             if (++totalActions > MAX_ACTIONS) return "failed"
             val node = if (action.node >= 0) obs.node(action.node) else null
-            if ((action.op == "tap" || action.op == "long_press") && node?.password == true) {
-                Log.w(TAG, "local refused tap on password node ${action.node}")
+            if ((action.op == "tap" || action.op == "long_press" || action.op == "type") &&
+                node?.password == true) {
+                Log.w(TAG, "local refused ${action.op} on password node ${action.node}")
                 return "failed"
             }
+            stage("Acting", describe(action, obs))
             val dispatchStart = SystemClock.elapsedRealtime()
-            val ok = dispatch(action, node, before.windowGen)
-            val dispatchMs = SystemClock.elapsedRealtime() - dispatchStart
-            Log.i(TAG, "local action op=${action.op} node=${action.node} ok=$ok dispatch=${dispatchMs}ms")
-            if (!ok) return "interrupted"
+            when (action.op) {
+                "open_app" -> {
+                    val ok = LocalApps.open(ax, action.text)
+                    logi("local action op=open_app label='${action.text}' ok=$ok " +
+                        "dispatch=${SystemClock.elapsedRealtime() - dispatchStart}ms")
+                    if (!ok) return "open_failed"
+                }
+                "type" -> {
+                    val failure = typeText(action, obs)
+                    logi("local action op=type node=${action.node} " +
+                        "failure=${failure ?: "none"} " +
+                        "dispatch=${SystemClock.elapsedRealtime() - dispatchStart}ms")
+                    if (failure != null) {
+                        typeFailure = failure
+                        return "type_failed"
+                    }
+                }
+                else -> {
+                    val ok = dispatch(action, node, before.windowGen)
+                    logi("local action op=${action.op} node=${action.node} ok=$ok " +
+                        "dispatch=${SystemClock.elapsedRealtime() - dispatchStart}ms")
+                    if (!ok) return "interrupted"
+                }
+            }
             if (action.expect.kind != Expect.Kind.NONE) {
                 val verifyStart = SystemClock.elapsedRealtime()
                 val after = awaitObservation(before)
                 val verified = after != null && TreeDiff.verify(action.expect, before, after)
-                Log.i(TAG, "local verify expect=${action.expect.kind} ok=$verified " +
+                logi("local verify expect=${action.expect.kind} ok=$verified " +
                     "verify=${SystemClock.elapsedRealtime() - verifyStart}ms")
                 if (!verified) return "failed"
                 if (after != null) before = after
@@ -169,6 +249,42 @@ internal class LocalSession(
             }
         }
         return "ok"
+    }
+
+    /**
+     * Type [action]'s text into its field (fix1). The field is resolved
+     * from the observation — the action's node, else the focused node,
+     * else the first editable node — focused by a coordinate tap when it
+     * does not already hold input focus, then committed through the
+     * [TextEntry] chain, which verifies against the field's real text.
+     * Returns null on success, or the failure reason.
+     */
+    private suspend fun typeText(action: PlanAction, obs: Observation): String? {
+        val target = when {
+            action.node >= 0 -> obs.node(action.node)
+            obs.focusedNode >= 0 -> obs.node(obs.focusedNode)
+            else -> obs.nodes.firstOrNull { it.editable }
+        } ?: return "no text field on this screen"
+        if (target.password) return "refused: password field"
+        var live = LocalCapture.liveNode(ax, target) ?: return "the field left the screen"
+        if (!live.isFocused) {
+            // A real tap through the existing gesture path is the reliable
+            // way to focus launcher-style fields; then re-resolve the node.
+            val params = JSONObject().put("input_window", obs.windowGen)
+                .put("x", target.centerX).put("y", target.centerY)
+            callDispatch("click", params)
+            delay(SETTLE_MS)
+            live = LocalCapture.liveNode(ax, target) ?: return "the field left the screen"
+        }
+        val port = LiveTextField(ax, owner, live, target.password)
+        return when (val result = TextEntry.enter(port, action.text)) {
+            is TextEntry.Result.Ok -> {
+                logi("local type ok via ${result.method}")
+                null
+            }
+            is TextEntry.Result.PasswordRefused -> "refused: password field"
+            is TextEntry.Result.Failed -> result.reasons.joinToString("; ")
+        }
     }
 
     /** Poll the tree until it changes or the verify budget runs out. */
@@ -199,10 +315,6 @@ internal class LocalSession(
                 if (node == null) return false
                 params.put("x", node.centerX).put("y", node.centerY).put("mouse_button", "right")
                 "click"
-            }
-            "type" -> {
-                params.put("text", action.text)
-                "type_text"
             }
             "key" -> {
                 params.put("key", when (action.key) {

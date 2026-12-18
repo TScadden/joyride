@@ -7,6 +7,10 @@ on:
       - local-mod/phase1
       - local-mod/phase2
       - local-mod/frontdoor
+      - local-mod/fix1
+      - local-mod/voice
+      - local-mod/vision
+      - local-mod/assistant
 
 jobs:
   build:

@@ -28,7 +28,7 @@ import org.json.JSONObject
 object PlanValidator {
     const val MAX_ACTIONS = 6
 
-    private val OPS = setOf("tap", "long_press", "type", "key", "scroll", "swipe", "expect")
+    private val OPS = setOf("tap", "long_press", "type", "key", "scroll", "swipe", "expect", "open_app")
     private val KEYS = setOf("enter_safe", "enter", "back", "home", "delete", "tab")
     private val DIRS = setOf("up", "down")
 
@@ -136,9 +136,30 @@ object PlanValidator {
                     }
                 }
                 "type" -> {
-                    if (action.text.isBlank()) errors.add("$where: type needs non-empty text")
-                    else if (obs.nodes.none { it.editable })
+                    if (action.text.isBlank()) {
+                        errors.add("$where: type needs non-empty text")
+                    } else if (action.node >= 0) {
+                        // Node-targeted typing (fix1): the field is named, so
+                        // it does not have to declare itself editable — the
+                        // launcher search field does not. It must exist, not
+                        // be a password field, and plausibly take text
+                        // (editable, focused, or tappable).
+                        val node = obs.node(action.node)
+                        when {
+                            node == null ->
+                                errors.add("$where: node ${action.node} is not in the observation")
+                            node.password ->
+                                errors.add("$where: node ${action.node} is a password field; never type into it")
+                            !node.editable && !node.focused && !node.clickable ->
+                                errors.add("$where: node ${action.node} cannot receive text")
+                        }
+                    } else if (obs.nodes.none { it.editable } && obs.focusedNode < 0) {
                         errors.add("$where: no editable field is on this screen")
+                    }
+                }
+                "open_app" -> {
+                    if (action.text.isBlank())
+                        errors.add("$where: open_app needs an app label in \"text\"")
                 }
                 "key" -> if (action.key !in KEYS)
                     errors.add("$where: key \"${action.key}\" is not one of ${KEYS.joinToString()}")

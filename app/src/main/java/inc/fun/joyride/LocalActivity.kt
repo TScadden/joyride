@@ -2,6 +2,7 @@ package inc.`fun`.joyride
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Typeface
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -10,6 +11,7 @@ import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowInsets
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -21,6 +23,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import inc.`fun`.joyride.skydive.BenchmarkTasks
+import inc.`fun`.joyride.skydive.LocalStatus
 import inc.`fun`.joyride.skydive.ModelCatalog
 import inc.`fun`.joyride.skydive.ModelSpec
 import inc.`fun`.joyride.skydive.SkydiveForeground
@@ -44,7 +47,13 @@ import kotlinx.coroutines.launch
  * Phase 2 additions: a planner selector (the Phase 1 stub, or the
  * on-device llama.cpp model planner), the model download-on-first-use
  * flow (pinned size + SHA-256, see ModelStore), and the 10-task
- * benchmark list — tapping a benchmark fills the task and starts it.
+ * benchmark list.
+ *
+ * fix1: the screen now respects the status-bar / cutout insets (nothing
+ * renders under the Dynamic Island), leads with a live session status
+ * area fed by [LocalStatus] (stage, step count, scrolling session log —
+ * the same events the session logs), and keeps the benchmark list
+ * behind one expander instead of ten full-screen buttons.
  *
  * Launch it with: adb shell am start -a inc.fun.joyride.LOCAL_TASK
  */
@@ -54,9 +63,16 @@ class LocalActivity : Activity() {
     private lateinit var modelStatus: TextView
     private lateinit var downloadButton: Button
     private lateinit var downloadProgress: ProgressBar
+    private lateinit var statusStage: TextView
+    private lateinit var statusDetail: TextView
+    private lateinit var statusSteps: TextView
+    private lateinit var logView: TextView
+    private lateinit var logScroll: ScrollView
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var pendingBenchmark = 0
     private var downloading = false
+
+    private val statusListener: () -> Unit = { runOnUiThread { renderStatus() } }
 
     /** Spinner rows: index 0 is the stub; 1.. are ModelCatalog entries. */
     private val spinnerLabels: List<String>
@@ -68,25 +84,78 @@ class LocalActivity : Activity() {
         return if (index <= 0) null else ModelCatalog.ALL[index - 1]
     }
 
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun LinearLayout.spaced(view: View, topDp: Int = 0, height: Int = WRAP_CONTENT) {
+        addView(view, LinearLayout.LayoutParams(MATCH_PARENT, height).apply {
+            if (topDp > 0) topMargin = dp(topDp)
+        })
+    }
+
+    private fun sectionHeader(text: String) = TextView(this).apply {
+        this.text = text
+        textSize = 15f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        val pad = (16 * resources.displayMetrics.density).toInt()
+        val pad = dp(16)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
         }
         root.addView(TextView(this).apply {
-            text = "Local task (Phase 2)"
-            textSize = 20f
+            text = "Local task"
+            textSize = 22f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }, MATCH_PARENT, WRAP_CONTENT)
         root.addView(TextView(this).apply {
             text = "Runs entirely on this phone. No account, no network " +
-                "(except the one-time model download). Try: open Clock and " +
-                "start a 30 second timer."
-            setPadding(0, pad / 2, 0, pad / 2)
+                "(except the one-time model download)."
+            textSize = 14f
+            setPadding(0, dp(4), 0, 0)
         }, MATCH_PARENT, WRAP_CONTENT)
 
-        root.addView(TextView(this).apply { text = "Planner" }, MATCH_PARENT, WRAP_CONTENT)
+        // --- Session status (fix1): stage, detail, steps, live log. ---
+        root.spaced(sectionHeader("Session"), topDp = 20)
+        statusStage = TextView(this).apply {
+            textSize = 17f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        root.spaced(statusStage, topDp = 4)
+        statusDetail = TextView(this).apply { textSize = 14f }
+        root.spaced(statusDetail, topDp = 2)
+        statusSteps = TextView(this).apply { textSize = 13f }
+        root.spaced(statusSteps, topDp = 2)
+        logView = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xffe0e0e0.toInt())
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        logScroll = ScrollView(this).apply {
+            setBackgroundColor(0xff101014.toInt())
+            addView(logView, MATCH_PARENT, WRAP_CONTENT)
+        }
+        root.spaced(logScroll, topDp = 8, height = dp(150))
+
+        // --- Task + Start: the primary action, first. ---
+        root.spaced(sectionHeader("Task"), topDp = 20)
+        taskInput = EditText(this).apply {
+            setText("Open Clock and start a 30 second timer")
+            hint = "Try: open Clock and start a 30 second timer"
+            setSingleLine(false)
+            textSize = 16f
+        }
+        root.spaced(taskInput, topDp = 6)
+        root.spaced(Button(this).apply {
+            text = "Start local task"
+            textSize = 16f
+            setOnClickListener { pendingBenchmark = 0; start() }
+        }, topDp = 10, height = dp(54))
+
+        // --- Planner + model, compact. ---
+        root.spaced(sectionHeader("Planner"), topDp = 20)
         plannerSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@LocalActivity,
                 android.R.layout.simple_spinner_dropdown_item, spinnerLabels)
@@ -96,52 +165,88 @@ class LocalActivity : Activity() {
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
         }
-        root.addView(plannerSpinner, MATCH_PARENT, WRAP_CONTENT)
-        modelStatus = TextView(this).apply { setPadding(0, pad / 4, 0, 0) }
-        root.addView(modelStatus, MATCH_PARENT, WRAP_CONTENT)
+        root.spaced(plannerSpinner, topDp = 4)
+        modelStatus = TextView(this).apply { textSize = 13f }
+        root.spaced(modelStatus, topDp = 4)
         downloadButton = Button(this).apply {
             text = "Download model"
             setOnClickListener { downloadSelected() }
         }
-        root.addView(downloadButton, MATCH_PARENT, WRAP_CONTENT)
+        root.spaced(downloadButton, topDp = 6)
         downloadProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000
             visibility = View.GONE
         }
-        root.addView(downloadProgress, MATCH_PARENT, WRAP_CONTENT)
+        root.spaced(downloadProgress, topDp = 6)
 
-        taskInput = EditText(this).apply {
-            setText("Open Clock and start a 30 second timer")
-            setSingleLine(false)
+        // --- Benchmarks behind one expander (fix1). ---
+        val benchmarkBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
         }
-        root.addView(taskInput, MATCH_PARENT, WRAP_CONTENT)
-        root.addView(Button(this).apply {
-            text = "Start local task"
-            setOnClickListener { pendingBenchmark = 0; start() }
-        }, MATCH_PARENT, WRAP_CONTENT)
-
-        root.addView(TextView(this).apply {
-            text = "Benchmark tasks (tap one to run it)"
-            textSize = 16f
-            setPadding(0, pad, 0, pad / 4)
-        }, MATCH_PARENT, WRAP_CONTENT)
         for (task in BenchmarkTasks.ALL) {
-            root.addView(Button(this).apply {
+            benchmarkBox.spaced(Button(this).apply {
                 text = "${task.id}. ${task.text}"
+                textSize = 13f
                 setOnClickListener {
                     taskInput.setText(task.text)
                     pendingBenchmark = task.id
                     start()
                 }
-            }, MATCH_PARENT, WRAP_CONTENT)
+            }, topDp = 6, height = dp(46))
         }
-        setContentView(ScrollView(this).apply { addView(root) })
+        val benchmarkToggle = Button(this).apply {
+            text = "Benchmark tasks ▸"
+            setOnClickListener {
+                val show = benchmarkBox.visibility == View.GONE
+                benchmarkBox.visibility = if (show) View.VISIBLE else View.GONE
+                text = if (show) "Benchmark tasks ▾" else "Benchmark tasks ▸"
+            }
+        }
+        root.spaced(benchmarkToggle, topDp = 20, height = dp(48))
+        root.spaced(benchmarkBox, topDp = 2)
+
+        val scroll = ScrollView(this).apply { addView(root) }
+        // Keep every row clear of the status bar, cutout and nav bar:
+        // edge-to-edge is enforced at this targetSdk, so pad from insets.
+        scroll.setOnApplyWindowInsetsListener { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            root.setPadding(pad + bars.left, pad + bars.top,
+                pad + bars.right, pad + bars.bottom)
+            insets
+        }
+        setContentView(scroll)
         refreshModelUi()
+        renderStatus()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        LocalStatus.addListener(statusListener)
+        renderStatus()
+    }
+
+    override fun onPause() {
+        LocalStatus.removeListener(statusListener)
+        super.onPause()
     }
 
     override fun onDestroy() {
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun renderStatus() {
+        if (!::statusStage.isInitialized) return
+        val snap = LocalStatus.snapshot()
+        statusStage.text = snap.stage
+        statusDetail.text = snap.detail
+        statusSteps.text = "Steps: ${snap.steps} · Actions: ${snap.actions}" +
+            if (snap.running) " · Running" else ""
+        logView.text = if (snap.log.isEmpty()) "No session yet this launch."
+            else snap.log.joinToString("\n")
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun refreshModelUi() {

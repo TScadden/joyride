@@ -106,6 +106,12 @@ class SkydiveForeground : android.app.Service() {
         Log.i("Joyride", "Connected in ${SystemClock.elapsedRealtime()-start} ms")
     }
 
+    /** Local loop stage line for the session overlay (fix1). */
+    fun localStage(text: String) {
+        if (active !== this) return
+        controls?.setStatus(text)
+    }
+
     /**
      * Local mode (Phase 1): no peer, no signaling, no ChatGPT sign-in, and
      * none of the cloud session timers. The projection grant is still

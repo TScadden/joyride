@@ -98,6 +98,7 @@ class LlamaPlanner(
         val ops = plan.actions.joinToString(", ") { action ->
             when (action.op) {
                 "tap", "long_press" -> "${action.op} node ${action.node}"
+                "open_app" -> "open ${action.text}"
                 "type" -> "type \"${action.text.take(24)}\""
                 "key" -> "key ${action.key}"
                 "scroll", "swipe" -> "${action.op} ${action.dir}"
@@ -192,7 +193,8 @@ Reply with ONE JSON object only, no other text:
 Each action is one of:
 {"op":"tap","node":12} - tap node 12 (the node must list "click")
 {"op":"long_press","node":12} - long-press node 12 (the node must list "long_click")
-{"op":"type","text":"hello"} - type into the focused editable field
+{"op":"open_app","text":"Clock"} - open an app by its name; always use this to open an app instead of the app drawer or launcher search
+{"op":"type","text":"hello","node":12} - type into node 12; name the field whenever you can see it (omit "node" only when the field is already focused and not listed)
 {"op":"key","key":"enter_safe"} - keys: enter_safe, back, home, delete, tab
 {"op":"scroll","dir":"down"} or {"op":"swipe","dir":"up"} - dir is "up" or "down"
 {"op":"expect","any_change":true} - placed after an action, verifies the screen changed; variants: "window_change":true, "text_present":"..."
@@ -213,7 +215,7 @@ Rules:
       "items": {
         "type": "object",
         "properties": {
-          "op": {"type": "string", "enum": ["tap", "long_press", "type", "key", "scroll", "swipe", "expect"]},
+          "op": {"type": "string", "enum": ["tap", "long_press", "type", "key", "scroll", "swipe", "expect", "open_app"]},
           "node": {"type": "integer"},
           "text": {"type": "string"},
           "key": {"type": "string"},

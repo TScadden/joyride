@@ -27,7 +27,11 @@ data class PlanAction(
         val json = JSONObject().put("op", op)
         when (op) {
             "tap", "long_press" -> json.put("node", node)
-            "type" -> json.put("text", text)
+            "type" -> {
+                json.put("text", text)
+                if (node >= 0) json.put("node", node)
+            }
+            "open_app" -> json.put("text", text)
             "key" -> json.put("key", key)
             "scroll", "swipe" -> json.put("dir", dir)
         }
@@ -112,6 +116,7 @@ class StubPlanner : LocalPlanner {
     private var planCounter = 0L
     private var launched = false
     private var launchAttempts = 0
+    private var openAppTried = false
     private var drawerOpened = false
     private var digitsEntered = false
     private var started = false
@@ -121,6 +126,7 @@ class StubPlanner : LocalPlanner {
         planCounter = 0
         launched = false
         launchAttempts = 0
+        openAppTried = false
         drawerOpened = false
         digitsEntered = false
         started = false
@@ -144,6 +150,17 @@ class StubPlanner : LocalPlanner {
                 if (++launchAttempts > 2) return finish(emptyList(), "Stub: $label would not open.", true)
             }
             if (!launched) {
+                // Fast path first (fix1): resolve the label through
+                // PackageManager and fire the launch intent. The drawer
+                // archaeology below is only the fallback for when the
+                // intent could not be fired (the session reports the
+                // step's outcome as "open_failed").
+                if (!openAppTried) {
+                    openAppTried = true
+                    launched = true
+                    return finish(listOf(PlanAction("open_app", text = label,
+                        expect = Expect(Expect.Kind.WINDOW_CHANGE))), "Opening $label", false)
+                }
                 // Node 1 is always the window root; an app icon is never it.
                 val icon = obs.nodes.drop(1).firstOrNull {
                     it.text.equals(label, ignoreCase = true) || it.desc.equals(label, ignoreCase = true)

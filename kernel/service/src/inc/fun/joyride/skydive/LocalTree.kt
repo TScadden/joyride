@@ -36,6 +36,8 @@ class RawNode(
     val enabled: Boolean,
     val password: Boolean,
     val children: List<RawNode> = emptyList(),
+    /** Live AccessibilityNodeInfo on device; always null in the pure layer/tests. */
+    val handle: Any? = null,
 )
 
 /** One node of the pruned Observation tree. Bounds are screen pixels. */
@@ -58,6 +60,8 @@ data class TreeNodeData(
     val selected: Boolean,
     val enabled: Boolean,
     val password: Boolean,
+    /** Live node handle (device only; see [RawNode.handle]). Never serialized. */
+    val handle: Any? = null,
 ) {
     val width get() = right - left
     val height get() = bottom - top
@@ -173,7 +177,8 @@ object LocalTree {
                     scrollable = node.scrollable, editable = node.editable,
                     focused = node.focused || node.inputFocused, checkable = node.checkable,
                     checked = node.checked, selected = node.selected,
-                    enabled = node.enabled, password = node.password))
+                    enabled = node.enabled, password = node.password,
+                    handle = node.handle))
             }
             for (child in node.children) walk(child, depth + 1)
         }

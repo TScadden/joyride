@@ -59,7 +59,25 @@ internal object LocalCapture {
             checked = node.isChecked, selected = node.isSelected,
             enabled = node.isEnabled, password = password,
             children = children,
+            handle = node,
         )
+    }
+
+    /**
+     * Resolve an observed node back to a live [AccessibilityNodeInfo].
+     * First tries the handle captured with the observation (refreshed in
+     * place); if that node is gone, re-walks the current target window and
+     * matches by content signature. Null when the field has left the screen.
+     */
+    fun liveNode(ax: SkydiveWindows, data: TreeNodeData): AccessibilityNodeInfo? {
+        (data.handle as? AccessibilityNodeInfo)?.let { if (it.refresh()) return it }
+        val target = ax.target() ?: return null
+        val window = ax.windows.firstOrNull { it.id == target.id } ?: return null
+        val root = window.root ?: return null
+        val inputFocus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val flat = LocalTree.flatten(read(root, inputFocus))
+        return flat.nodes.firstOrNull { it.signature() == data.signature() }
+            ?.handle as? AccessibilityNodeInfo
     }
 
     /** "android.widget.Button" → "Button"; keeps the simple class name. */
