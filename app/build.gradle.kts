@@ -49,6 +49,11 @@ dependencies {
     implementation("io.github.dokar3:quickjs-kt-android:1.0.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("io.github.webrtc-sdk:android:150.7871.10")
+    // Phase 2 on-device planner: llama.cpp behind a Kotlin API, core engine
+    // module ONLY (Apache-2.0). The llamabro-server module (HTTP over Wi-Fi)
+    // is deliberately excluded — the brain is phone-only and the planner
+    // boundary stays in-process method calls, never sockets.
+    implementation("io.github.whyisitworking:llamabro:2.4.0-alpha")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     testImplementation("junit:junit:4.13.2")
